@@ -100,6 +100,24 @@ Broader news and strategy changes require post-market review, regression tests a
 separate performance validation; daily data refresh does not require daily source
 rewrites. The cooldown is a paper experiment, not a validated profit improvement.
 
+## Storage and free-budget controls
+
+Use account-wide $0 budgets with usage blocking enabled for Actions and related
+metered products. Standard public Linux runners remain the execution profile;
+private notification jobs consume the account's included allowance. Do not enable
+paid overages, larger runners, paid APIs or an expanded cache allowance.
+This repository does not upload artifacts or maintain Actions caches.
+Both repositories' Actions retention is configured to 30 days. After a successful
+afternoon session the runtime removes only `logs/bot_YYYYMMDD.log` older than 30
+days and `reports/news-YYYYMMDD.json` older than 90 days. Trading DB rows, account
+bindings, journals, audit reports, backups and private fill issues are preserved.
+The runtime clones only the latest encrypted checkpoint to reduce download size.
+This does not erase old Git objects: encrypted checkpoint commit history still
+grows and needs storage review separately. Never force-rewrite the active state
+branch or delete the ledger to reduce storage. Existing Git snapshots can still
+contain expired diagnostic files; this is retention of the current runtime copy,
+not a promise of historical erasure or unlimited repository storage.
+
 ## Tests
 
 Install `requirements.txt`, then run `python -m pytest -q`. Tests use synthetic

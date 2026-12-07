@@ -130,7 +130,7 @@ def execute(segment):
     known.write_text(os.environ['STATE_KNOWN_HOSTS'], encoding='utf-8')
     os.environ['GIT_SSH_COMMAND'] = f'ssh -i "{identity}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="{known}"'
     state_dir = base/'state'
-    git(base, 'clone', '--single-branch', '--branch', 'runtime-state', f'git@github.com:{STATE_REPO}.git', str(state_dir))
+    git(base, 'clone', '--depth', '1', '--single-branch', '--branch', 'runtime-state', f'git@github.com:{STATE_REPO}.git', str(state_dir))
     state = State(state_dir)
     data = base/'data'
     unpack_state((state_dir/'ledger.enc').read_bytes(), data, key)
@@ -202,6 +202,13 @@ def execute(segment):
                     state.meta['fill_alert_queue_ok'] = False
                     print('WARNING: private fill alert queue needs review.')
                 if segment == 'pm':
+                    from runtime_retention import prune_generated_files
+                    try:
+                        state.meta['retention_removed_files'] = prune_generated_files(data, now.date())
+                        state.meta['retention_ok'] = True
+                    except OSError:
+                        state.meta['retention_ok'] = False
+                        print('WARNING: generated-file retention needs review.')
                     state.meta['last_audit_ok'] = private_audit(data, private_log)
                     state.meta['last_audit_date'] = now.strftime('%Y-%m-%d')
                     if not state.meta['last_audit_ok']:
