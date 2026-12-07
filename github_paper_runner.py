@@ -116,7 +116,7 @@ def execute(segment):
     identity.write_text(os.environ['STATE_DEPLOY_KEY'].strip()+'\n', encoding='utf-8')
     identity.chmod(0o600)
     known = base/'known_hosts'
-    known.write_text(os.environ['GITHUB_KNOWN_HOSTS'], encoding='utf-8')
+    known.write_text(os.environ['STATE_KNOWN_HOSTS'], encoding='utf-8')
     os.environ['GIT_SSH_COMMAND'] = f'ssh -i "{identity}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="{known}"'
     state_dir = base/'state'
     git(base, 'clone', '--single-branch', '--branch', 'runtime-state', f'git@github.com:{STATE_REPO}.git', str(state_dir))
