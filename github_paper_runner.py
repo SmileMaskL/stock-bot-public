@@ -159,11 +159,24 @@ def execute(segment):
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     with (data/'private-console.log').open('wb') as private_log:
+        from fill_alerts import queue_fills, execution_max
+        last_notified = -1
+        alert_retry_at = 0.0
         child = subprocess.Popen([sys.executable, '-u', str(ROOT/'main.py'), '--config', str(config), *args],
                                  stdout=private_log, stderr=subprocess.STDOUT)
         checkpoint = time.monotonic()
         try:
             while child.poll() is None:
+                if segment != 'check' and time.monotonic() >= alert_retry_at:
+                    try:
+                        current_max = execution_max(data/'trades.db')
+                        if current_max != last_notified:
+                            last_notified = queue_fills(data/'trades.db', key, base)
+                            state.meta['fill_alert_queue_ok'] = True
+                    except Exception:
+                        state.meta['fill_alert_queue_ok'] = False
+                        print('WARNING: private fill alert queue needs review.', flush=True)
+                        alert_retry_at = time.monotonic()+60
                 if stopped:
                     child.terminate()
                     child.wait(timeout=100)
@@ -182,6 +195,12 @@ def execute(segment):
                 shutil.copy2(data/'private-console.log', data/'logs'/'console-check.log')
                 state.publish(data, key)
             if segment != 'check':
+                try:
+                    queue_fills(data/'trades.db', key, base)
+                    state.meta['fill_alert_queue_ok'] = True
+                except Exception:
+                    state.meta['fill_alert_queue_ok'] = False
+                    print('WARNING: private fill alert queue needs review.')
                 if segment == 'pm':
                     state.meta['last_audit_ok'] = private_audit(data, private_log)
                     state.meta['last_audit_date'] = now.strftime('%Y-%m-%d')

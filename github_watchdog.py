@@ -23,6 +23,7 @@ def api(path):
 def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=0, uncertain_orders=0):
     """Pure monitoring rules. No lease release, order, restart or account change."""
     if meta.get('owner')!='github': return ['host_ownership_review']
+    if meta.get('fill_alert_queue_ok') is False: return ['private_fill_alert_queue_failed']
     today=now.strftime('%Y-%m-%d')
     done=set(meta.get('completed',[]))
     if meta.get('dirty'):
@@ -66,6 +67,12 @@ def inspect_private(now):
         status=api('actions/runs/'+run_id)['status']
     data=base/'data'
     unpack_state((state/'ledger.enc').read_bytes(),data,os.environ['STATE_ENCRYPTION_KEY'])
+    # Backup delivery for the currently running older runner and missed final notifications.
+    from fill_alerts import queue_fills
+    try:
+        queue_fills(data/'trades.db',os.environ['STATE_ENCRYPTION_KEY'],base)
+    except Exception:
+        return ['private_fill_alert_queue_failed']
     heartbeat=None
     log=data/'logs'/f'bot_{now:%Y%m%d}.log'
     if log.exists():

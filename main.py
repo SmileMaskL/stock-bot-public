@@ -127,6 +127,7 @@ class TradingBot:
         self._grade_tries: dict[str, int] = {}
         self.feed: RealtimeFeed | None = None          # build_bot 에서 설정 (실시간 시세)
         self.dart: DisclosureMonitor | None = None     # build_bot 에서 설정 (전자공시)
+        self.market_news = None  # independent RSS worker; no broker calls
         self.dart_block_negative = bool(config.raw.get("dart", {}).get("block_negative", True))
         self.dart_exit_severe = bool(config.raw.get("dart", {}).get("exit_on_severe", True))
         self.fast_exit = bool(config.raw.get("realtime", {}).get("fast_exit", True))
@@ -148,7 +149,7 @@ class TradingBot:
         if deadline:
             msg += f", {exit_at:%H:%M} 자동 종료 예정"
         self.notifier.info(msg)
-        for svc in (self.feed, self.dart):
+        for svc in (self.feed, self.dart, self.market_news):
             if svc is not None:
                 svc.start()
         try:
@@ -171,7 +172,7 @@ class TradingBot:
         except KeyboardInterrupt:
             self.log.info("사용자 중단(Ctrl+C)")
         finally:
-            for svc in (self.feed, self.dart):
+            for svc in (self.feed, self.dart, self.market_news):
                 if svc is not None:
                     svc.stop()
             self.notifier.info("자동매매 봇 종료")
@@ -1078,6 +1079,12 @@ class TradingBot:
                 status[code] = "신호 발생·추격매수 방지"
                 self._note_once(f"{trade_date}:chase:{code}", f"매수 신호 {code} → {chase.reason}")
                 continue
+            if self.market_news is not None:
+                pause = self.market_news.pause_reason(self.clock())
+                if pause:
+                    status[code] = pause
+                    self._note_once(f'{trade_date}:news:{code}', f'{code} 신규 매수 보류: {pause}')
+                    continue
             # 전자공시(DART): 최근 악재 공시(유상증자·CB·소송·상장폐지 등) 종목은 매수 보류
             if self.dart is not None and self.dart_block_negative:
                 level, why = self.dart.check(code, trade_date)
@@ -1227,6 +1234,9 @@ def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> 
     bot = TradingBot(cfg, client, recorder, notifier, risk, doc=doc, ai=advisor)
     bot.account_fp = fingerprint
     holder["bot"] = bot
+    if cfg.mode == 'virtual' and cfg.raw.get('free_news', {}).get('enabled'):
+        from market_news import MarketNews
+        bot.market_news = MarketNews(cfg.path('report_dir'), clock=now_kst)
 
     # --- 실시간 시세 (웹소켓, 무료) ---
     rt_cfg = cfg.raw.get("realtime", {})

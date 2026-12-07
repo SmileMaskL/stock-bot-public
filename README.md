@@ -46,8 +46,6 @@ The cloud profile disables paid AI calls and local subscription CLIs. Technical
 rules and configured risk limits remain; this differs from local AI-assisted operation.
 `workflow_dispatch` defaults to a read-only broker check. It does not test a fill.
 
-## Tests
-
 ## Health alerts and account renewal
 
 `Paper trading health alerts` checks completed paper workflow failures,
@@ -70,6 +68,39 @@ and a read-only broker check before orders are enabled. Never replace the old
 ledger's account binding to make a new account fit. Compare returns separately;
 a fresh virtual cash allocation is not investment profit. This application does
 not submit account applications or reset contests automatically.
+
+## Private fill notices
+
+New execution rows are polled every two seconds by new paper sessions. Encrypted
+events and an account-bound cursor are pushed to a separate private `paper-alerts`
+branch, never the trading-state branch. A workflow in the private repository
+checks that the destination is still private and creates an owner-mention issue.
+GitHub email/web notification delivery depends on user settings and service delays.
+The watchdog also queues missing notices from the five-minute checkpoints, which
+covers an older running session without restarting it. Historical fills are not
+resent when the cursor is initialized. Account/ledger resets require explicit
+cursor review. No account numbers, broker order IDs or credentials enter notices.
+Private notification jobs consume the account's included private Actions minutes;
+the free allowance is finite. Delivery failures generate Actions failure alerts.
+No paid allowance is enabled by this code. A recorded fill is checked against the
+broker again in the post-market review; it is not proof of profitable operation.
+
+## Daily official news inputs
+
+The virtual server profile collects Fed and ECB official RSS releases at startup
+and every fifteen minutes in a separate worker. Dated titles/links and source
+health are stored in encrypted private daily reports. This covers selected official
+sources, not every market or trending story. No paid AI service is called.
+An exact official policy-decision title with a verified recent publication time
+pauses new entries for sixty minutes; technical signals and all existing limits
+still apply afterward. Exits/reconciliation are unaffected. Domestic DART negative
+and severe-disclosure rules remain in force. Missing feeds are marked unavailable,
+not interpreted as bullish news. Untrusted text never executes or rewrites code.
+Broader news and strategy changes require post-market review, regression tests and
+separate performance validation; daily data refresh does not require daily source
+rewrites. The cooldown is a paper experiment, not a validated profit improvement.
+
+## Tests
 
 Install `requirements.txt`, then run `python -m pytest -q`. Tests use synthetic
 accounts and simulated brokers. Never attach real ledgers to a public issue or PR.

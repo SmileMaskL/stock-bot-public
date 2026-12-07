@@ -770,6 +770,23 @@ def test_bot_no_orders_outside_market_hours(tmp_path: Path) -> None:
     assert bot.run_once(datetime(2025, 6, 2, 8, 30, tzinfo=KST)) is False      # 장 시작 전
 
 
+def test_official_news_pause_blocks_entry_then_allows_normal_signal(tmp_path: Path) -> None:
+    bars = uptrend_bars()
+    client = FakeClient(bars)
+    client.quote = breakout_quote(bars)
+    bot, rec, clock = make_bot(tmp_path, client)
+    bot.market_news = MagicMock()
+    bot.market_news.pause_reason.return_value = 'policy decision cooldown'
+    bot.run_once(clock())
+    assert client.placed == []
+    assert rec._query('SELECT * FROM executions') == []
+    bot.market_news.pause_reason.return_value = ''
+    clock.t += timedelta(minutes=2)
+    bot._last_scan = -1e9
+    bot.run_once(clock())
+    assert len(client.placed) == 1 and client.placed[0][1] == 'BUY'
+
+
 def test_bot_kill_switch_liquidates(tmp_path: Path) -> None:
     client = FakeClient(uptrend_bars(), cash=7_000_000)
     client.holdings = [{"code": "005930", "name": "삼성전자", "qty": 100, "ord_psbl_qty": 100, "avg_price": 30000,
@@ -789,6 +806,8 @@ def test_bot_stop_loss_sell_records_pnl(tmp_path: Path) -> None:
                         "current_price": 9790, "eval_pnl": 0, "eval_pnl_pct": 0}]
     client.quote = {"price": 9790, "open": 9790, "high": 9790, "low": 9790, "volume": 1, "trading_halt": False}
     bot, rec, clock = make_bot(tmp_path, client, watchlist=())
+    bot.market_news = MagicMock()
+    bot.market_news.pause_reason.return_value = 'policy decision cooldown'
     bot.run_once(clock())
     assert client.placed == [("005930", "SELL", 10)]
     clock.t += timedelta(seconds=10)
