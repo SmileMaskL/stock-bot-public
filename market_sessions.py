@@ -27,6 +27,39 @@ NXT_AFTER = (time(15, 40), time(20, 0))
 KR_ORDER_SESSIONS = ("nxt_pre", "regular", "nxt_after")
 
 
+def kr_reference_sessions(now: datetime) -> dict[str, str]:
+    """Venue-specific reference clock, never an order permission or live status.
+
+    KRX after-market effective 2026-09-14; see MARKET_HOURS.md.
+    Holidays, eligible instruments and broker/account capabilities are separate.
+    Existing kr_session/order gates intentionally remain unchanged.
+    """
+    if now.tzinfo is None:
+        raise ValueError("Timezone-aware datetime required")
+    local = now.astimezone(KST)
+    result = {"KRX": "closed", "NXT": "closed"}
+    if local.weekday() >= 5:
+        return result
+    t = local.time()
+    if time(9) <= t < time(15, 20):
+        result["KRX"] = "regular"
+    elif time(15, 20) <= t < time(15, 30):
+        result["KRX"] = "closing_auction"
+    elif time(15, 40) <= t < time(16):
+        result["KRX"] = "closing_price"
+    elif local.date() >= date(2026, 9, 14) and time(16) <= t < time(20):
+        result["KRX"] = "after_market"
+    if NXT_PRE[0] <= t < NXT_PRE[1]:
+        result["NXT"] = "pre_market"
+    elif NXT_MAIN[0] <= t < NXT_MAIN[1]:
+        result["NXT"] = "regular"
+    elif NXT_AFTER[0] <= t < NXT_AFTER[1]:
+        result["NXT"] = "after_market"
+    elif local.date() >= date(2026, 9, 14) and time(15, 30) <= t < time(15, 40):
+        result["NXT"] = "opening_auction"
+    return result
+
+
 def us_reference_session(now: datetime) -> tuple[str, date]:
     """Return normal weekly session and ET trading date, NOT live market status."""
     if now.tzinfo is None:
@@ -85,6 +118,8 @@ def research_context(now: datetime) -> str:
     local = now.astimezone(ET)
     session, trade_date = us_reference_session(now)
     return (
+        f"[국내 시장 시각 참고] KST {now.astimezone(KST):%Y-%m-%d %H:%M}, "
+        f"통상 세션={kr_reference_sessions(now)}. 주문 가능 여부를 뜻하지 않는다.\n"
         f"[시장 시각 참고] 미국 동부 {local:%Y-%m-%d %H:%M %Z}, "
         f"통상 세션={session}, 미국 거래일={trade_date.isoformat()}.\n"
         "이는 주간 시간표 참고값이며 휴장일·조기폐장·거래정지를 반영한 실시간 개장 판정이 아니다. "

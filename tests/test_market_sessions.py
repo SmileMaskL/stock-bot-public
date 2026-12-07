@@ -8,6 +8,27 @@ from ai_advisor import build_user_prompt
 from config import DEFAULTS, ConfigError, validate_config
 from market_sessions import ET, KST, research_context, us_reference_session
 from risk_manager import RiskManager, _kr_holidays
+from market_sessions import kr_reference_sessions
+
+
+@pytest.mark.parametrize("stamp,krx,nxt", [
+    ("2026-12-07T08:00", "closed", "pre_market"),
+    ("2026-12-07T09:00", "regular", "closed"),
+    ("2026-12-07T09:00:30", "regular", "regular"),
+    ("2026-12-07T15:20", "closing_auction", "closed"),
+    ("2026-12-07T15:30", "closed", "opening_auction"),
+    ("2026-12-07T15:40", "closing_price", "after_market"),
+    ("2026-12-07T16:00", "after_market", "after_market"),
+    ("2026-12-07T20:00", "closed", "closed"),
+    ("2026-12-12T17:00", "closed", "closed"),
+    ("2026-09-11T17:00", "closed", "after_market"),
+])
+def test_domestic_reference_does_not_expand_order_window(stamp, krx, nxt):
+    now = datetime.fromisoformat(stamp).replace(tzinfo=KST)
+    assert kr_reference_sessions(now) == {"KRX": krx, "NXT": nxt}
+    risk = RiskManager({}, {"open_time": "09:00", "close_time": "15:20"}, MagicMock())
+    if now.time() >= time(15, 20) or now.time() < time(9):
+        assert not risk.is_market_open(now)
 
 
 @pytest.mark.parametrize("stamp,expected,day", [
