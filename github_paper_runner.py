@@ -93,8 +93,15 @@ def private_audit(data, output):
         result = subprocess.run([sys.executable, str(ROOT/'contest_audit.py'), '--db', str(data/'trades.db'),
                                  '--output', str(reports/'latest-audit.json')],
                                 stdout=output, stderr=subprocess.STDOUT, timeout=60)
-        return result.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+        if result.returncode != 0:
+            return False
+        report = json.loads((reports/'latest-audit.json').read_text(encoding='utf-8'))
+        progress = report['live_readiness_observation']
+        progress['source_commit'] = os.getenv('GITHUB_SHA', 'unknown')
+        (reports/f"readiness-{datetime.now(KST):%Y%m%d}.json").write_text(
+            json.dumps(progress, ensure_ascii=False, indent=2), encoding='utf-8')
+        return True
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         return False
 
 class State:

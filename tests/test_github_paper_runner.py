@@ -8,6 +8,23 @@ import pytest
 from cryptography.fernet import Fernet, InvalidToken
 from github_paper_runner import pack_state, unpack_state, eligible, State
 
+
+def test_private_daily_readiness_is_preserved_for_day_over_day_comparison(tmp_path, monkeypatch):
+    import github_paper_runner as runner
+    from types import SimpleNamespace
+    reports=tmp_path/'reports'; reports.mkdir()
+    prior=reports/'readiness-20260101.json'; prior.write_text('prior evidence')
+    def run(*args, **kwargs):
+        (reports/'latest-audit.json').write_text(json.dumps({'live_readiness_observation':
+            {'completed_strategy_round_trips': 0, 'live_authorized': False}}))
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(runner.subprocess,'run',run)
+    monkeypatch.setenv('GITHUB_SHA','synthetic-commit')
+    assert runner.private_audit(tmp_path, None)
+    target=reports/f'readiness-{runner.datetime.now(runner.KST):%Y%m%d}.json'
+    assert json.loads(target.read_text())['source_commit']=='synthetic-commit'
+    assert prior.read_text()=='prior evidence'
+
 def test_wal_encrypted_backup_preserves_uncheckpointed_rows(tmp_path):
     data = tmp_path/'data'; data.mkdir()
     db = sqlite3.connect(data/'trades.db')
