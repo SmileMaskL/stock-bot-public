@@ -120,5 +120,14 @@ not a promise of historical erasure or unlimited repository storage.
 
 ## Tests
 
+The private afternoon audit also reports live-readiness **observation** progress.
+The current free-news cloud cohort begins 2026-12-08; older AI-assisted trades are
+retained but excluded from that cohort. Initial observation milestones are 8–12
+weeks and 100 completed strategy round trips, not a sufficient sample guarantee,
+approval score or promised live launch date. The report lists remaining evidence
+and leaves live authorization false even after those milestones. Review cohort
+boundaries whenever the strategy changes. Daily user reports must distinguish
+ledger observations from broker-verified evidence and prior versus current versions.
+
 Install `requirements.txt`, then run `python -m pytest -q`. Tests use synthetic
 accounts and simulated brokers. Never attach real ledgers to a public issue or PR.
