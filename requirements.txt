@@ -1,0 +1,13 @@
+requests>=2.31,<3
+python-dotenv>=1.0,<2
+PyYAML>=6.0,<7
+pandas>=2.2,<3
+numpy>=1.26,<3
+holidays>=0.50
+tzdata>=2024.1
+pytest>=8.0,<9
+anthropic>=1.0,<2
+websocket-client>=1.8,<2
+cryptography>=44,<52
+
+exchange-calendars>=4.5,<5

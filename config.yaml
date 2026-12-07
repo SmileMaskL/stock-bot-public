@@ -1,0 +1,164 @@
+MODE: virtual
+domains:
+  virtual: https://openapivts.koreainvestment.com:29443
+  real: https://openapi.koreainvestment.com:9443
+api:
+  throttle_sec:
+    virtual: 1.0
+    real: 0.07
+  max_retries: 3
+  backoff_base_sec: 1.0
+  timeout_sec: 10
+  token_cache_file: token_cache.json
+  token_refresh_margin_sec: 3600
+watchlist:
+- 005930
+- '000660'
+- '373220'
+- '207940'
+- 005380
+- '000270'
+- 068270
+- '035420'
+- '035720'
+- '105560'
+- '055550'
+- '012330'
+- 051910
+- '006400'
+- 028260
+- '042700'
+- '247540'
+- 086520
+strategy:
+  max_breakout_extension_pct: 1.0
+  ma_short: 5
+  ma_long: 20
+  momentum_ma: 20
+  trend_price_ma: 20
+  k: 0.5
+  volume_avg_days: 5
+  volume_ratio: 1.5
+  volume_time_adjust: true
+  rsi_period: 14
+  rsi_min: 45
+  rsi_max: 75
+  take_profit_pct: 3.5
+  take_profit_ratio: 0.5
+  trailing_stop_pct: 1.5
+  stop_loss_pct: 2.0
+  force_exit_time: '15:15'
+  allow_overnight: false
+  entry_start_time: 09:05
+  entry_end_time: '15:00'
+  max_entries_per_code_per_day: 1
+risk:
+  daily_loss_limit_pct: 3.0
+  max_position_pct: 20.0
+  max_positions: 5
+  fee_buffer_pct: 0.1
+  order_timeout_sec: 120
+  manage_external_holdings: true
+market:
+  open_time: 09:00
+  close_time: '15:20'
+  exchange_close_time: '15:30'
+  report_time: '15:40'
+  extra_holidays: []
+nxt:
+  enabled: false
+  route: NXT
+  sessions:
+  - pre
+  - main
+  - after
+  max_order_krw: 1000000
+  price_band_pct: 5.0
+us:
+  enabled: false
+  exchanges:
+  - NASD
+  - NYSE
+  - AMEX
+  sessions:
+  - regular
+  max_order_usd: 1000
+  price_band_pct: 5.0
+  symbols: []
+loop:
+  interval_sec: 20
+  idle_interval_sec: 60
+  entry_scan_sec: 60
+  scan_budget_sec: 15
+paths:
+  log_dir: logs
+  db_file: trades.db
+  report_dir: reports
+ai:
+  enabled: true
+  provider: auto
+  claude_cli_model: ''
+  codex_cli_model: ''
+  schedule:
+  - 08:35
+  - '11:05'
+  - '13:00'
+  claude_model: claude-opus-5-5
+  claude_effort: medium
+  openai_model: gpt-6-astra
+  max_searches: 8
+  timeout_sec: 300
+  min_confidence: 0.6
+  max_new_candidates: 5
+  active_buy: false
+  buy_confidence: 0.6
+  exit_on_consensus_negative: true
+  accuracy_feedback: true
+  accuracy_lookback_days: 30
+  accuracy_min_samples: 10
+  accuracy_min_rate: 0.45
+realtime:
+  enabled: true
+  url: ws://ops.koreainvestment.com:21000
+  max_codes: 40
+  stale_sec: 15
+  fast_exit: true
+dart:
+  enabled: true
+  refresh_sec: 180
+  lookback_days: 4
+  max_pages: 40
+  block_negative: true
+  exit_on_severe: true
+document:
+  dir: reports/daily
+  retention_days: 7
+  refresh_sec: 300
+insights:
+  enabled: true
+  flow_enabled: true
+  flow_days: 3
+  flow_block_dual_sell: true
+  min_strength: 100
+  learn_lookback_days: 30
+  code_loss_streak: 2
+  code_cooldown_days: 5
+  daily_loss_streak: 3
+  kind_min_trades: 5
+  kind_min_profit_factor: 0.8
+  market_enabled: true
+  market_indexes:
+  - '0001'
+  - '1001'
+  market_block_drop_pct: 2.0
+  market_half_drop_pct: 1.0
+  market_ma_days: 20
+  market_below_ma_factor: 0.7
+  market_refresh_sec: 120
+  upper_limit_buffer_pct: 3.0
+  max_day_gain_pct: 15.0
+backtest:
+  initial_cash: 10000000
+  fee_pct: 0.015
+  sell_tax_pct: 0.2
+  slippage_pct: 0.05

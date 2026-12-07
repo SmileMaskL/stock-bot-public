@@ -1,0 +1,19 @@
+# Separate US paper bot; launch with python us_auto.py --run-paper.
+# Examples for simulation, not investment recommendations. All amounts USD.
+enabled: true
+budget_usd: 2000
+max_order_usd: 500
+max_positions: 3
+stop_loss_pct: 2
+take_profit_pct: 3.5
+daily_loss_pct: 3
+poll_seconds: 60
+order_timeout_seconds: 120
+extra_holidays: []
+watchlist:
+  - symbol: AAPL
+    exchange: NASD
+  - symbol: MSFT
+    exchange: NASD
+  - symbol: SPY
+    exchange: AMEX

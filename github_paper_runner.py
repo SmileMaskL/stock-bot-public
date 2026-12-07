@@ -1,0 +1,225 @@
+"""Bounded paper-validation sessions; private encrypted state, fail-closed handoff.
+
+No account data, broker responses or exception text may reach Actions stdout.
+An interrupted/failed session leaves a durable dirty marker and blocks new orders.
+"""
+from __future__ import annotations
+import argparse
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from contextlib import closing
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from cryptography.fernet import Fernet
+
+KST = ZoneInfo('Asia/Seoul')
+ROOT = Path(__file__).resolve().parent
+PUBLIC_REPO = 'SmileMaskL/stock-bot-public'
+STATE_REPO = 'SmileMaskL/stock-bot'
+MAX_BYTES = 100 * 1024 * 1024
+
+def git(folder, *args):
+    p = subprocess.run(['git', '-C', str(folder), *args], capture_output=True)
+    if p.returncode:
+        raise RuntimeError('Private state operation failed')
+    return p.stdout
+
+def pack_state(data: Path, key: str) -> bytes:
+    """Use SQLite backup API, never copy an active WAL database file directly."""
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot = Path(tmp) / 'trades.db'
+        with closing(sqlite3.connect((data / 'trades.db').resolve().as_uri()+'?mode=ro', uri=True)) as src:
+            with closing(sqlite3.connect(snapshot)) as dst:
+                src.backup(dst)
+                if dst.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                    raise RuntimeError('Ledger integrity failure')
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+            z.write(snapshot, 'trades.db')
+            for sub in ('logs', 'reports', 'journal'):
+                for p in (data / sub).rglob('*') if (data/sub).exists() else []:
+                    if p.is_file() and not p.is_symlink():
+                        z.write(p, p.relative_to(data).as_posix())
+            cache = data / 'token_cache.json'
+            if cache.is_file():
+                z.write(cache, cache.name)
+        if out.tell() > MAX_BYTES:
+            raise RuntimeError('Private state size limit')
+        return Fernet(key.encode()).encrypt(out.getvalue())
+
+def unpack_state(payload: bytes, data: Path, key: str):
+    raw = Fernet(key.encode()).decrypt(payload)
+    if len(raw) > MAX_BYTES:
+        raise RuntimeError('Private state size limit')
+    data.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        if sum(i.file_size for i in z.infolist()) > MAX_BYTES:
+            raise RuntimeError('Expanded state size limit')
+        for item in z.infolist():
+            p = Path(item.filename)
+            if p.is_absolute() or '..' in p.parts or '\\' in item.filename:
+                raise RuntimeError('Invalid private state path')
+            if item.filename not in ('trades.db', 'token_cache.json') and p.parts[0] not in ('logs', 'reports', 'journal'):
+                raise RuntimeError('Unexpected private state file')
+            z.extract(item, data)
+    if not (data/'trades.db').is_file():
+        raise RuntimeError('Missing private ledger')
+    with closing(sqlite3.connect((data/'trades.db').resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+            raise RuntimeError('Ledger integrity failure')
+
+def eligible(meta, run_id, segment, now):
+    if meta.get('schema') != 1 or meta.get('owner') != 'github':
+        raise RuntimeError('Host handoff is not authorized')
+    if meta.get('dirty') is not False:
+        raise RuntimeError('Previous session requires private reconciliation')
+    if now.strftime('%Y-%m-%d') > meta.get('enabled_until', ''):
+        raise RuntimeError('Paper validation authorization expired')
+    return f'{now:%Y-%m-%d}:{segment}' not in meta.get('completed', [])
+
+class State:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.meta = json.loads((self.folder/'control.json').read_text())
+
+    def publish(self, data=None, key=None):
+        if data is not None:
+            payload = pack_state(data, key)
+            (self.folder/'ledger.enc').write_bytes(payload)
+        (self.folder/'control.json').write_text(json.dumps(self.meta, sort_keys=True), encoding='utf-8')
+        git(self.folder, 'add', 'ledger.enc', 'control.json')
+        git(self.folder, '-c', 'user.name=Paper state service', '-c', 'user.email=paper-state@users.noreply.github.com',
+            'commit', '--allow-empty', '-m', 'Private paper session checkpoint')
+        # Fast-forward push is a compare-and-swap lock. Never force push/reset/retry a conflicting lock.
+        git(self.folder, 'push', 'origin', 'HEAD:runtime-state')
+
+def execute(segment):
+    if os.getenv('GITHUB_REPOSITORY') != PUBLIC_REPO or os.getenv('GITHUB_REF') != 'refs/heads/main':
+        raise RuntimeError('Unsupported execution context')
+    if os.getenv('ACTIONS_STEP_DEBUG', '').lower() == 'true' or os.getenv('ACTIONS_RUNNER_DEBUG', '').lower() == 'true':
+        raise RuntimeError('Debug logging is not allowed')
+    from server_runner import prepare_config
+    key = os.environ['STATE_ENCRYPTION_KEY']
+    run_id = os.environ['GITHUB_RUN_ID'] + ':' + os.environ.get('GITHUB_RUN_ATTEMPT', '1')
+    base = Path(os.environ['RUNNER_TEMP']) / 'stockbot-private'
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    identity = base/'identity'
+    identity.write_text(os.environ['STATE_DEPLOY_KEY'].strip()+'\n', encoding='utf-8')
+    identity.chmod(0o600)
+    known = base/'known_hosts'
+    known.write_text(os.environ['GITHUB_KNOWN_HOSTS'], encoding='utf-8')
+    os.environ['GIT_SSH_COMMAND'] = f'ssh -i "{identity}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="{known}"'
+    state_dir = base/'state'
+    git(base, 'clone', '--single-branch', '--branch', 'runtime-state', f'git@github.com:{STATE_REPO}.git', str(state_dir))
+    state = State(state_dir)
+    data = base/'data'
+    unpack_state((state_dir/'ledger.enc').read_bytes(), data, key)
+    config = prepare_config(ROOT/'config.yaml', data)
+    now = datetime.now(KST)
+    if segment == 'check':
+        args = ['--check']
+    else:
+        deadline = {'am':'12:00', 'pm':'15:50'}[segment]
+        # A delayed morning job skips straight to the dependent afternoon job.
+        if now.strftime('%H:%M') >= deadline:
+            print('Session window has ended; no orders submitted.')
+            return 0
+        if not eligible(state.meta, run_id, segment, now):
+            print('Session already completed; no orders submitted.')
+            return 0
+        state.meta.update(dirty=True, active_run=run_id, active_segment=segment)
+        state.publish()  # Must durably acquire ownership BEFORE starting any broker operation.
+        args = ['--exit-at', deadline]
+    stopped = False
+    def stop(*_):
+        nonlocal stopped
+        stopped = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    with (data/'private-console.log').open('wb') as private_log:
+        child = subprocess.Popen([sys.executable, '-u', str(ROOT/'main.py'), '--config', str(config), *args],
+                                 stdout=private_log, stderr=subprocess.STDOUT)
+        checkpoint = time.monotonic()
+        try:
+            while child.poll() is None:
+                if stopped:
+                    child.terminate()
+                    child.wait(timeout=100)
+                    raise RuntimeError('Session interrupted; reconciliation required')
+                if segment != 'check' and time.monotonic()-checkpoint >= 300:
+                    state.publish(data, key)  # dirty stays true throughout execution
+                    checkpoint = time.monotonic()
+                    print('Paper session active; private checkpoint saved.', flush=True)
+                time.sleep(2)
+            if child.returncode != 0:
+                raise RuntimeError('Paper session failed; inspect private diagnostics')
+            if segment == 'check':
+                private_log.flush()
+                (data/'logs').mkdir(exist_ok=True)
+                import shutil
+                shutil.copy2(data/'private-console.log', data/'logs'/'console-check.log')
+                state.publish(data, key)
+            if segment != 'check':
+                # Save private stdout alongside the private logs, never upload public artifacts.
+                private_log.flush()
+                (data/'logs').mkdir(exist_ok=True)
+                import shutil
+                shutil.copy2(data/'private-console.log', data/'logs'/f'console-{segment}.log')
+                state.meta.update(dirty=False, active_run=None, active_segment=None)
+                state.meta.setdefault('completed', []).append(f'{now:%Y-%m-%d}:{segment}')
+                state.meta['completed'] = state.meta['completed'][-40:]
+                state.publish(data, key)
+            print('Read-only broker check passed.' if segment == 'check' else 'Paper session completed; encrypted private state saved.')
+            return 0
+        except BaseException:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=100)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+            if segment != 'check':
+                # Retain dirty state even if the process exited cleanly after an external stop.
+                state.meta['dirty'] = True
+                try:
+                    private_log.flush()
+                    (data/'logs').mkdir(exist_ok=True)
+                    import shutil
+                    shutil.copy2(data/'private-console.log', data/'logs'/f'console-{segment}.log')
+                    state.publish(data, key)
+                except Exception:
+                    pass
+            else:
+                try:
+                    private_log.flush()
+                    (data/'logs').mkdir(exist_ok=True)
+                    import shutil
+                    shutil.copy2(data/'private-console.log', data/'logs'/'console-check.log')
+                    state.publish(data, key)
+                except Exception:
+                    pass
+            raise
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--segment', choices=['check','am','pm'], required=True)
+    a = p.parse_args()
+    try:
+        return execute(a.segment)
+    except BaseException:
+        # Never echo exception bodies/tracebacks; these can include private broker data.
+        print('BLOCKED: private-state or broker validation failed. No automatic retry; review privately.')
+        return 2
+
+if __name__ == '__main__':
+    raise SystemExit(main())

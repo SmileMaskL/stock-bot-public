@@ -1,0 +1,51 @@
+"""Read-only, repeatable contest performance audit. No broker calls or orders."""
+import argparse
+import json
+import sqlite3
+from datetime import date
+from pathlib import Path
+from trade_insights import build_round_trips
+
+
+def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
+    date.fromisoformat(end_date)
+    if not 0 <= cost_pct <= 10:
+        raise ValueError('Invalid estimated cost percentage')
+    with sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True) as db:
+        db.row_factory = sqlite3.Row
+        rows = [dict(r) for r in db.execute('SELECT * FROM executions ORDER BY ts,id')]
+        daily = [dict(r) for r in db.execute('SELECT * FROM daily_reports ORDER BY trade_date')]
+    gross = build_round_trips(rows, 0)
+    net = build_round_trips(rows, cost_pct)
+    kinds = sorted({t.kind for t in net})
+    return {
+        'contest_end_date_user_reported': end_date,
+        'rank_user_reported': 3327,
+        'rank_metric_and_participant_count': 'unknown',
+        'estimated_round_trip_cost_pct_of_sale_value': cost_pct,
+        'completed_strategy_trades_excludes_test_and_external': len(net),
+        'gross_pnl': round(sum(t.pnl for t in gross), 2),
+        'estimated_net_pnl': round(sum(t.pnl for t in net), 2),
+        'estimated_net_winners': sum(t.pnl > 0 for t in net),
+        'by_entry_kind': {k: {'trades': sum(t.kind == k for t in net),
+                            'estimated_net_pnl': round(sum(t.pnl for t in net if t.kind == k), 2)} for k in kinds},
+        'daily_account_reports': daily,
+        'limitations': ['Estimated costs are not broker settlement amounts.',
+                       'Small sample; historical filter comparisons do not establish future returns.',
+                       'Daily reports may omit the active session; this is not a live balance query.',
+                       'No account reset, order or database update is performed.'],
+    }
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--db', default=str(Path(__file__).with_name('trades.db')))
+    ap.add_argument('--end-date', default='2026-12-20')
+    ap.add_argument('--cost-pct', type=float, default=0.23)
+    ap.add_argument('--output')
+    args = ap.parse_args()
+    result = json.dumps(audit(args.db, args.end_date, args.cost_pct), ensure_ascii=False, indent=2)
+    if args.output:
+        Path(args.output).write_text(result, encoding='utf-8')
+    else:
+        print(result)

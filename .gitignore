@@ -1,0 +1,46 @@
+.env
+token_cache.json
+*.lock
+# SQLite 거래 DB 및 보조 파일 (WAL/SHM/저널에도 거래 기록이 남음)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+logs/
+reports/
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+
+# 2026-12-03 백업 저장소용 추가
+.claude/
+*.env
+!.env.example
+
+# 적용 전 원본 백업 (로컬 전용)
+backups/
+us-profiles/
+.venv-us/
+us-test-*/
+*.log
+*.pid
+*.stdout
+*.stderr
+live-profiles/
+.ai-work/
+
+# Server private runtime
+.env.*
+!.env.example
+state/
+journal/
+migration/
+server-runtime.yaml
+*.pem
+*.key
+domestic-stop.request
+.trading-disabled
+*.enc
+control.json
+private-console.log
