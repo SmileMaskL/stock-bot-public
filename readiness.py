@@ -6,12 +6,12 @@ from trade_insights import build_round_trips
 COHORT_START = '2026-12-08'
 
 
-def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_START):
+def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_START, cost_pct=0.23):
     today = date.fromisoformat(as_of) if as_of else datetime.now(ZoneInfo('Asia/Seoul')).date()
     start = date.fromisoformat(cohort_start)
     cutoff = start.strftime('%Y%m%d')
     end = today.strftime('%Y%m%d')
-    trips = [t for t in build_round_trips(executions, 0.23)
+    trips = [t for t in build_round_trips(executions, cost_pct)
              if cutoff <= t.open_date <= t.close_date <= end]
     days = len({r['trade_date'] for r in daily_reports if cutoff <= r['trade_date'] <= end})
     elapsed = max(0, (today-start).days)

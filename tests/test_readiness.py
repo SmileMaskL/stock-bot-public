@@ -29,3 +29,8 @@ def test_future_cohort_has_zero_elapsed_progress():
     r = readiness([], [], as_of='2026-12-07')
     assert r['calendar_observation_days'] == 0
     assert r['remaining_calendar_days_to_initial_review'] == 57
+
+
+def test_readiness_uses_audits_selected_cost_assumption():
+    r = readiness(trip('20261209'), [], as_of='2026-12-09', cost_pct=1)
+    assert r['estimated_net_pnl'] == -0.01

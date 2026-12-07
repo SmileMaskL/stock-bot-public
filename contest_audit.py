@@ -31,7 +31,7 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
         'by_entry_kind': {k: {'trades': sum(t.kind == k for t in net),
                             'estimated_net_pnl': round(sum(t.pnl for t in net if t.kind == k), 2)} for k in kinds},
         'daily_account_reports': daily,
-        'live_readiness_observation': readiness(rows, daily),
+        'live_readiness_observation': readiness(rows, daily, cost_pct=cost_pct),
         'limitations': ['Estimated costs are not broker settlement amounts.',
                        'Small sample; historical filter comparisons do not establish future returns.',
                        'Daily reports may omit the active session; this is not a live balance query.',
