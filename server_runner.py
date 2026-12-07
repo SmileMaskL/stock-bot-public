@@ -19,6 +19,7 @@ def prepare_config(source: Path, data_dir: Path) -> Path:
     raw['ai']['enabled'] = False
     raw['ai']['provider'] = 'api'
     raw['free_news'] = {'enabled': True}
+    raw['strategy']['bounded_entry_orders'] = True
     validate_config(raw)
     target = data_dir / 'server-runtime.yaml'
     temp = target.with_suffix('.tmp')

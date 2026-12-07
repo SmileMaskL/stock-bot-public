@@ -19,7 +19,7 @@ from datetime import datetime, time, timedelta
 from typing import Any, Callable
 
 from config import AppConfig, ConfigError, confirm_real_mode, load_config, load_secrets, now_kst, parse_hhmm
-from kis_api import InvalidOrderError, KISAPIError, KISClient, OrderUncertainError, build_client
+from kis_api import InvalidOrderError, KISAPIError, KISClient, OrderUncertainError, build_client, krx_tick
 from logger import AccountMismatchError, TradeRecorder, disable_console_quick_edit, get_logger, setup_logging
 from notifier import Notifier
 from report_doc import DailyDocument
@@ -727,7 +727,8 @@ class TradingBot:
     # ==================================================================
     # 주문 실행 (공통)
     # ==================================================================
-    def _place(self, trade_date: str, code: str, side: str, qty: int, ref_price: float, reason: str) -> str:
+    def _place(self, trade_date: str, code: str, side: str, qty: int, ref_price: float, reason: str,
+               *, limit_price: float | None = None) -> str:
         now = self.clock()  # 조회/재시도로 시간이 흘렀을 수 있으므로 주문 직전에 다시 확인
         if not self.risk.is_market_open(now):
             self.log.warning("장 운영시간이 아니므로 주문하지 않음: %s %s", side, code)
@@ -740,6 +741,10 @@ class TradingBot:
         if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
             self.log.warning("주문 수량 0주 이하 → 주문 생략: %s %s %r", side, code, qty)
             return SKIPPED
+        if limit_price is not None and (side != 'BUY' or not math.isfinite(limit_price)
+                                       or limit_price <= 0 or limit_price > ref_price):
+            return SKIPPED
+        order_type = 'LIMIT' if limit_price is not None else 'MARKET'
         if side == "BUY" and not self.risk.lock.acquire(code, "BUY"):
             self.log.info("주문 잠금 중 → 중복 매수 차단: %s", code)
             return SKIPPED
@@ -747,7 +752,7 @@ class TradingBot:
             self.risk.lock.acquire(code, "SELL")  # 청산은 잠금과 무관하게 진행, 잠금만 설정
 
         # API 호출 전에 주문 의도를 먼저 영속화 → 호출 중 프로세스가 죽어도 재시작 시 체결조회로 대사
-        order_id = self.db.record_order(code=code, side=side, qty=qty, price=ref_price, order_type="MARKET",
+        order_id = self.db.record_order(code=code, side=side, qty=qty, price=limit_price if limit_price is not None else ref_price, order_type=order_type,
                                         reason=reason, status="PENDING_SUBMIT", trade_date=trade_date)
         check = (self._buy_guard(trade_date, code, reason.startswith(AI_MOMENTUM)) if side == "BUY"
                  else self._market_guard)
@@ -764,7 +769,8 @@ class TradingBot:
             return True
 
         try:
-            res = self.client.place_order(code, side, qty, order_type="MARKET", guard=guard)
+            kwargs = {'price':limit_price} if limit_price is not None else {}
+            res = self.client.place_order(code, side, qty, order_type=order_type, guard=guard, **kwargs)
         except OrderUncertainError as exc:
             self.db.update_order(order_id, status="UNCERTAIN", message=str(exc))
             self._handle_error("place_order", exc, extra=f"{side} {code} {qty}주 - 체결조회로 확인 예정")
@@ -782,7 +788,8 @@ class TradingBot:
             self.db.set_order_number(order_id, res["odno"], res["org_no"])
             self.db.update_order(order_id, status="SUBMITTED", message=res["message"])
         side_kr = "매수" if side == "BUY" else "매도"
-        msg = f"[주문] {side_kr} {code} {qty}주 시장가 (기준가 {ref_price:,.0f}원, {reason}) 주문번호 {res['odno']}"
+        label = f'지정가 {limit_price:,.0f}원' if limit_price is not None else '시장가'
+        msg = f"[주문] {side_kr} {code} {qty}주 {label} (기준가 {ref_price:,.0f}원, {reason}) 주문번호 {res['odno']}"
         self.log.info(msg)
         self.notifier.trade(msg)
         return SUBMITTED
@@ -1137,14 +1144,45 @@ class TradingBot:
                 qty = scale_buy_qty(qty, latest.size_factor / ai_dec.size_factor)
                 if qty <= 0:
                     continue
+            limit_price = None
+            if self.cfg.mode == 'virtual' and self.cfg.strategy.get('bounded_entry_orders', False):
+                # Sizing/flow calls can take seconds. Never chase above the price
+                # used for sizing, and let the broker enforce the buy-price cap.
+                try:
+                    fresh = self.client.get_current_price(code)
+                except KISAPIError as exc:
+                    self._handle_error(f'entry_recheck:{code}', exc)
+                    continue
+                if fresh['trading_halt'] or fresh['price'] > quote['price']:
+                    status[code] = '주문 직전 가격 상승/거래정지로 보류'
+                    continue
+                evaluator = evaluate_entry if entry_kind == 'ENTRY' else evaluate_ai_momentum_entry
+                fresh_sig = evaluator(history, fresh['open'], fresh['price'], fresh['volume'], self.params,
+                                      day_fraction(self.clock()) if self.volume_time_adjust else None)
+                if not fresh_sig.buy:
+                    status[code] = '주문 직전 신호 소멸'
+                    continue
+                target = breakout_target(fresh['open'], float(history[-1]['high']), float(history[-1]['low']), self.params.k)
+                if extension_limit > 0 and not guard_entry(EntrySignal(True,'',target,{}),fresh['price'],extension_limit).buy:
+                    status[code] = '주문 직전 추격 제한'
+                    continue
+                limit_price = math.floor(fresh['price']/krx_tick(fresh['price']))*krx_tick(fresh['price'])
+                if limit_price <= 0 or (entry_kind == 'ENTRY' and limit_price < fresh_sig.target_price):
+                    status[code] = '호가단위 내 유효 진입가 없음'
+                    continue
+                sig = fresh_sig
             d = sig.details
             reason = (f"{entry_kind} 기준가 {sig.target_price:,.0f} / 거래량 {d.get('volume_ratio', 0):.2f}x / "
                       f"RSI {d.get('rsi') or 0:.1f} / AI: {ai_dec.reason}")
             notes = " / ".join(x for x in (mkt.reason, ins.reason) if x)
             if notes:
                 reason += f" / 데이터: {notes}"
-            result = self._place(trade_date, code, "BUY", qty, quote["price"], reason)
-            status[code] = "매수 주문"
+            if limit_price is None:
+                result = self._place(trade_date, code, "BUY", qty, quote["price"], reason)
+            else:
+                result = self._place(trade_date, code, "BUY", qty, quote["price"], reason, limit_price=limit_price)
+            status[code] = {SUBMITTED:'매수 주문', UNCERTAIN:'접수 여부 확인 중',
+                            SKIPPED:'전송 직전 매수 보류', REJECTED:'매수 요청 거절'}.get(result,'매수 상태 확인 필요')
             if result in (SUBMITTED, UNCERTAIN):  # 불확실 주문도 접수됐다고 가정하고 한도에 반영
                 pending.add(code)
                 num_positions += 1

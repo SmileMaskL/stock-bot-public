@@ -6,6 +6,7 @@ from datetime import date
 from pathlib import Path
 from trade_insights import build_round_trips
 from readiness import readiness
+from strategy_review import review
 
 
 def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
@@ -32,6 +33,7 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
                             'estimated_net_pnl': round(sum(t.pnl for t in net if t.kind == k), 2)} for k in kinds},
         'daily_account_reports': daily,
         'live_readiness_observation': readiness(rows, daily, cost_pct=cost_pct),
+        'strategy_comparison': review(rows, cost_pct),
         'limitations': ['Estimated costs are not broker settlement amounts.',
                        'Small sample; historical filter comparisons do not establish future returns.',
                        'Daily reports may omit the active session; this is not a live balance query.',

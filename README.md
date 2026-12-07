@@ -120,6 +120,21 @@ not a promise of historical erasure or unlimited repository storage.
 
 ## Tests
 
+The virtual server also rechecks an entry quote after sizing, skips a price rise
+above the sizing quote or a lost signal, and uses a tick-rounded LIMIT buy price
+no higher than that quote. Sell/stop orders remain unchanged. Existing partial-fill,
+timeout cancellation and uncertain-order reconciliation apply; a limit can remain
+unfilled and no automatic market-order fallback is introduced. This is execution
+price control, not a claim of higher returns.
+
+Private `reports/strategy-review-YYYYMMDD.json` compares actual observations before
+and after 2026-12-08 and attributes closed-trade losses/costs. Historical filter
+replays retain recorded exit prices/quantities and exclude some recorded entries;
+they are not portfolio backtests or independent A/B evidence. The traded-notional
+return in that report must not be labeled account return. With no new closed trades,
+return is unknown rather than zero. Do not optimize exit thresholds from daily OHLC
+paths or full-day volume, which cannot reconstruct intraday information at entry.
+
 The private afternoon audit also reports live-readiness **observation** progress.
 The current free-news cloud cohort begins 2026-12-08; older AI-assisted trades are
 retained but excluded from that cohort. Initial observation milestones are 8–12

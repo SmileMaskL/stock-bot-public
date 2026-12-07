@@ -770,6 +770,47 @@ def test_bot_no_orders_outside_market_hours(tmp_path: Path) -> None:
     assert bot.run_once(datetime(2025, 6, 2, 8, 30, tzinfo=KST)) is False      # 장 시작 전
 
 
+def test_bounded_entry_rejects_quote_rise_during_cash_lookup(tmp_path: Path) -> None:
+    bars=uptrend_bars(); client=FakeClient(bars); client.quote=breakout_quote(bars)
+    bot, rec, clock=make_bot(tmp_path,client)
+    bot.cfg.raw['strategy']['bounded_entry_orders']=True
+    def cash_lookup(code, price):
+        client.quote['price'] *= 1.05
+        return {'cash':client.cash, 'max_qty':None}
+    client.get_orderable_cash=cash_lookup
+    bot.run_once(clock())
+    assert not client.placed and not rec._query('SELECT * FROM orders')
+
+
+def test_bounded_entry_uses_broker_enforced_limit(tmp_path: Path) -> None:
+    import math
+    bars=uptrend_bars(); client=FakeClient(bars); client.quote=breakout_quote(bars)
+    tick=kis_api.krx_tick(client.quote['price'])
+    client.quote['price']=math.ceil(client.quote['price']/tick)*tick
+    bot, rec, clock=make_bot(tmp_path,client)
+    bot.cfg.raw['strategy']['bounded_entry_orders']=True
+    client.place_order=MagicMock(wraps=client.place_order)
+    bot.run_once(clock())
+    assert client.place_order.call_count==1
+    args=client.place_order.call_args.kwargs
+    assert args['order_type']=='LIMIT' and args['price']<=client.quote['price']
+    assert rec._query('SELECT order_type FROM orders')[0]['order_type']=='LIMIT'
+
+
+def test_unfilled_limit_is_not_a_fill_or_duplicate_buy(tmp_path: Path) -> None:
+    class UnfilledClient(FakeClient):
+        def place_order(self,*args,**kwargs):
+            res=super().place_order(*args,**kwargs)
+            self.orders[-1].update(filled_qty=0,avg_price=0,remaining_qty=self.orders[-1]['ord_qty'])
+            return res
+    bars=uptrend_bars(); client=UnfilledClient(bars); client.quote=breakout_quote(bars)
+    bot,rec,clock=make_bot(tmp_path,client)
+    assert bot._place('20250602','005930','BUY',1,10000,'ENTRY',limit_price=10000)=='SUBMITTED'
+    bot.run_once(clock())
+    assert len(client.placed)==1
+    assert not rec._query('SELECT * FROM executions')
+
+
 def test_official_news_pause_blocks_entry_then_allows_normal_signal(tmp_path: Path) -> None:
     bars = uptrend_bars()
     client = FakeClient(bars)
@@ -806,6 +847,7 @@ def test_bot_stop_loss_sell_records_pnl(tmp_path: Path) -> None:
                         "current_price": 9790, "eval_pnl": 0, "eval_pnl_pct": 0}]
     client.quote = {"price": 9790, "open": 9790, "high": 9790, "low": 9790, "volume": 1, "trading_halt": False}
     bot, rec, clock = make_bot(tmp_path, client, watchlist=())
+    bot.cfg.raw['strategy']['bounded_entry_orders'] = True
     bot.market_news = MagicMock()
     bot.market_news.pause_reason.return_value = 'policy decision cooldown'
     bot.run_once(clock())
