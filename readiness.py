@@ -36,6 +36,7 @@ def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_STAR
             'Drawdown across market regimes against an explicit user loss tolerance',
             'Recovery, duplicate prevention and real-broker operational differences',
             'Reliable live hosting and explicit live-trading authorization',
+            'Extended-hours live runner integration: broker session/order codes, venue eligibility, quote routing, limit exits and session-transition reconciliation',
         ],
         'limitations': [
             'Targets are observation milestones, not financial safety standards or pass conditions.',
@@ -43,5 +44,6 @@ def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_STAR
             'Reports and executions are ledger evidence, not independently verified broker evidence.',
             'A material strategy change requires cohort review; do not silently mix versions.',
             'No live start date can be inferred from elapsed time or database size alone.',
+            'Regular-session paper samples do not validate pre-market or after-market live performance.',
         ],
     }
