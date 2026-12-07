@@ -48,5 +48,28 @@ rules and configured risk limits remain; this differs from local AI-assisted ope
 
 ## Tests
 
+## Health alerts and account renewal
+
+`Paper trading health alerts` checks completed paper workflow failures,
+cancellations and timeouts. Its independent scheduled checks run approximately
+every ten minutes during the expected market window. It checks private state
+age, trading heartbeat, recent runtime errors, uncertain orders, missed sessions
+and daily audit status without sending any broker orders or changing ownership.
+Incident output contains fixed generic codes only. Enable GitHub Actions failed
+workflow email/web notifications and watch this repository. The manual
+`test_alert=true` option intentionally fails a no-trading job to test delivery.
+GitHub scheduling and email delivery can be delayed; this is not an independent
+always-on external monitoring service. A full GitHub outage can affect both the
+bot and its monitor. Desktop popups depend on the user's email/browser settings.
+
+Extending the application schedule does not extend the broker's paper account.
+Before renewal, stop new sessions, finish/reconcile orders, and preserve an
+encrypted final ledger for the old contest. A new account or a reset paper
+investment period needs a separate ledger and token cache, validated credentials,
+and a read-only broker check before orders are enabled. Never replace the old
+ledger's account binding to make a new account fit. Compare returns separately;
+a fresh virtual cash allocation is not investment profit. This application does
+not submit account applications or reset contests automatically.
+
 Install `requirements.txt`, then run `python -m pytest -q`. Tests use synthetic
 accounts and simulated brokers. Never attach real ledgers to a public issue or PR.
