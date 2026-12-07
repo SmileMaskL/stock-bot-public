@@ -1,0 +1,41 @@
+name: Paper trading health alerts
+on:
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        type: boolean
+        description: Send a clearly labeled notification test (no trading)
+        default: false
+  workflow_run:
+    workflows: [Domestic paper validation]
+    types: [completed]
+  schedule:
+    - cron: '7,17,27,37,47,57 23,0-7 * * 0-5'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: paper-health-watchdog
+  cancel-in-progress: false
+jobs:
+  health:
+    if: github.repository == 'SmileMaskL/stock-bot-public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Verify runtime without orders or public trading data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAPER_ENABLED: ${{ vars.PAPER_ENABLED }}
+          STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+          STATE_KNOWN_HOSTS: ${{ secrets.STATE_KNOWN_HOSTS }}
+        run: python github_watchdog.py

@@ -1,0 +1,36 @@
+from datetime import datetime,timedelta
+from zoneinfo import ZoneInfo
+from github_watchdog import assess
+
+NOW=datetime(2026,12,7,10,tzinfo=ZoneInfo('Asia/Seoul'))
+ACTIVE={'owner':'github','dirty':True,'completed':[]}
+
+def test_running_dirty_is_normal():
+    assert assess(ACTIVE,NOW,NOW,NOW,'in_progress')==[]
+
+def test_failed_session_is_not_unlocked():
+    before=ACTIVE.copy()
+    assert assess(ACTIVE,NOW,NOW,NOW,'completed')==['interrupted_session_requires_reconciliation']
+    assert ACTIVE==before
+
+def test_stale_checkpoint_and_frozen_child():
+    issues=assess(ACTIVE,NOW,NOW-timedelta(minutes=13),NOW-timedelta(minutes=16),'in_progress')
+    assert 'private_checkpoint_stale' in issues
+    assert 'trading_heartbeat_stale' in issues
+
+def test_private_errors_are_fixed_codes_only():
+    assert assess(ACTIVE,NOW,NOW,NOW,'in_progress',2,1)==['private_runtime_errors_detected','uncertain_orders_require_review']
+
+def test_missing_schedule_detected():
+    assert assess({'owner':'github','dirty':False},NOW,NOW,None,None)==['morning_session_not_started']
+
+def test_handoff_grace_and_afternoon_detection():
+    state={'owner':'github','dirty':False,'completed':['2026-12-07:am']}
+    assert assess(state,NOW.replace(hour=12,minute=5),NOW,None,None)==[]
+    assert assess(state,NOW.replace(hour=12,minute=16),NOW,None,None)==['afternoon_session_not_started']
+
+def test_clean_close_and_failed_audit():
+    state={'owner':'github','dirty':False,'completed':['2026-12-07:pm']}
+    assert assess(state,NOW.replace(hour=16,minute=11),NOW,None,None)==[]
+    state.update(last_audit_date='2026-12-07',last_audit_ok=False)
+    assert assess(state,NOW.replace(hour=16,minute=11),NOW,None,None)==['private_daily_audit_failed']

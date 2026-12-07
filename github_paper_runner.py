@@ -148,7 +148,8 @@ def execute(segment):
                         continue_after_contest=os.getenv('PAPER_CONTINUE_AFTER_CONTEST') == 'true'):
             print('Session already completed; no orders submitted.')
             return 0
-        state.meta.update(dirty=True, active_run=run_id, active_segment=segment)
+        state.meta.update(dirty=True, active_run=run_id, active_segment=segment,
+                          log_timezone=os.getenv('TZ','UTC'))
         state.publish()  # Must durably acquire ownership BEFORE starting any broker operation.
         args = ['--exit-at', deadline]
     stopped = False
