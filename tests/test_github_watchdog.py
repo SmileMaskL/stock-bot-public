@@ -1,4 +1,4 @@
-from datetime import datetime,timedelta
+from datetime import datetime,timedelta,time
 from zoneinfo import ZoneInfo
 from github_watchdog import assess
 
@@ -34,3 +34,11 @@ def test_clean_close_and_failed_audit():
     assert assess(state,NOW.replace(hour=16,minute=11),NOW,None,None)==[]
     state.update(last_audit_date='2026-12-07',last_audit_ok=False)
     assert assess(state,NOW.replace(hour=16,minute=11),NOW,None,None)==['private_daily_audit_failed']
+
+
+def test_normal_post_market_idle_does_not_raise_false_heartbeat_alert():
+    end=NOW.replace(hour=15,minute=40)
+    beat=NOW.replace(hour=15,minute=16)
+    assert assess(ACTIVE,end,end,beat,'in_progress') == []
+    assert assess(ACTIVE,end,end-timedelta(minutes=13),beat,'in_progress') == ['private_checkpoint_stale']
+    assert assess(ACTIVE,end,end,beat,'in_progress',heartbeat_close=time(16)) == ['trading_heartbeat_stale']

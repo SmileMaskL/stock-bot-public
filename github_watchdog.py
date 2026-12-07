@@ -20,7 +20,8 @@ def api(path):
     with urlopen(request,timeout=30) as response:
         return json.load(response)
 
-def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=0, uncertain_orders=0):
+def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=0, uncertain_orders=0,
+           heartbeat_close=time(15,20)):
     """Pure monitoring rules. No lease release, order, restart or account change."""
     if meta.get('owner')!='github': return ['host_ownership_review']
     if meta.get('fill_alert_queue_ok') is False: return ['private_fill_alert_queue_failed']
@@ -31,7 +32,9 @@ def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=
             return ['interrupted_session_requires_reconciliation']
         issues=[]
         if (now-checkpoint_at).total_seconds()>720: issues.append('private_checkpoint_stale')
-        if time(9,10)<=now.time().replace(tzinfo=None)<=time(15,50):
+        # The child intentionally stops trading heartbeats after its configured
+        # market close; checkpoints still prove the wrapper remains alive.
+        if time(9,10)<=now.time().replace(tzinfo=None)<heartbeat_close:
             if heartbeat_at is None or (now-heartbeat_at).total_seconds()>900:
                 issues.append('trading_heartbeat_stale')
         if recent_errors: issues.append('private_runtime_errors_detected')
@@ -48,7 +51,7 @@ def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=
         return ['daily_session_not_completed']
     return []
 
-def inspect_private(now):
+def inspect_private(now, heartbeat_close=time(15,20)):
     base=Path(os.environ['RUNNER_TEMP'])/'stockbot-watchdog-private'
     base.mkdir(mode=0o700,parents=True,exist_ok=True)
     identity=base/'identity'
@@ -91,7 +94,7 @@ def inspect_private(now):
             if dt.tzinfo is None: dt=dt.replace(tzinfo=KST)
             if now-timedelta(minutes=20)<=dt<=now: errors+=1
         uncertain=db.execute("SELECT count(*) FROM orders WHERE status='UNCERTAIN'").fetchone()[0]
-    return assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain)
+    return assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain,heartbeat_close)
 
 def main():
     try:
@@ -107,7 +110,7 @@ def main():
             print('Monitoring: paper trading intentionally disabled.')
             return 0
         now=datetime.now(KST)
-        from config import load_config
+        from config import load_config, parse_hhmm
         from risk_manager import RiskManager
         cfg=load_config(Path(__file__).with_name('config.yaml'))
         calendar=RiskManager(cfg.risk,cfg.market,None)
@@ -115,7 +118,7 @@ def main():
             # A completed failure above is still alerted outside market hours.
             print('Monitoring: outside expected trading window.')
             return 0
-        issues=inspect_private(now)
+        issues=inspect_private(now,parse_hhmm(cfg.market['close_time']))
         if issues:
             print('HEALTH_ALERT: '+','.join(issues))
             return 1
