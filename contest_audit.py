@@ -20,7 +20,7 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
     kinds = sorted({t.kind for t in net})
     return {
         'contest_end_date_user_reported': end_date,
-        'rank_user_reported': 3327,
+        'rank_user_reported': None,
         'rank_metric_and_participant_count': 'unknown',
         'estimated_round_trip_cost_pct_of_sale_value': cost_pct,
         'completed_strategy_trades_excludes_test_and_external': len(net),

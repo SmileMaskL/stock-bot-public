@@ -48,6 +48,28 @@ def test_completed_segment_not_repeated():
     assert eligible(meta,'1','am',now) is False
     assert eligible(meta,'1','pm',now) is True
 
+def test_extension_after_contest_still_requires_exclusive_clean_state():
+    meta={'schema':1,'owner':'github','dirty':False,'enabled_until':'2026-12-20'}
+    now=datetime(2027,1,4,tzinfo=ZoneInfo('Asia/Seoul'))
+    with pytest.raises(RuntimeError): eligible(meta,'1','am',now)
+    assert eligible(meta,'1','am',now,continue_after_contest=True)
+    for change in ({'dirty':True},{'owner':'laptop'}):
+        with pytest.raises(RuntimeError): eligible({**meta,**change},'1','am',now,continue_after_contest=True)
+    meta['completed']=['2027-01-04:am']
+    assert not eligible(meta,'1','am',now,continue_after_contest=True)
+
+def test_private_audit_failure_does_not_print_private_output(tmp_path,monkeypatch,capsys):
+    from github_paper_runner import private_audit
+    import subprocess
+    def fail(*args,**kwargs):
+        assert kwargs['stdout'] is sink
+        assert kwargs['stderr']==subprocess.STDOUT
+        raise subprocess.TimeoutExpired('private analysis',60)
+    monkeypatch.setattr('github_paper_runner.subprocess.run',fail)
+    with (tmp_path/'private.log').open('wb') as sink:
+        assert private_audit(tmp_path,sink) is False
+    assert capsys.readouterr().out==''
+
 def test_push_failure_is_not_suppressed(tmp_path, monkeypatch):
     (tmp_path/'control.json').write_text(json.dumps({'dirty':False}))
     state=State(tmp_path)

@@ -29,7 +29,14 @@ Do not clear a dirty marker without reconciling outstanding and uncertain orders
 The scheduled workflow starts at 23:45 UTC Sunday–Thursday (08:45 KST weekdays).
 Morning and afternoon jobs hand off at approximately 12:00 KST and end at 15:50.
 Holidays are handled by the application's trading calendar. The private control
-file supplies an expiry date; sessions after that date fail closed.
+file supplies the original contest expiry date. The owner-authorized repository
+variable `PAPER_CONTINUE_AFTER_CONTEST=true` allows continued paper validation
+after that date; it does not bypass ownership, dirty-state or duplicate-session
+checks. Set `PAPER_ENABLED=false` to stop future trading jobs. Broker account
+expiry is independent: this application never renews or resets an account.
+After each successful afternoon session, a read-only performance audit is saved
+as `reports/latest-audit.json` inside the encrypted private state. Audit failures
+are flagged separately and do not discard the trading ledger.
 There is a handoff gap while the next runner starts. GitHub can delay or drop
 scheduled jobs. This is bounded paper validation, not guaranteed always-on hosting
 or a suitable basis for unattended real-money trading. Failure notifications from

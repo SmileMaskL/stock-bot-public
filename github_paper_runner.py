@@ -77,14 +77,25 @@ def unpack_state(payload: bytes, data: Path, key: str):
         if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
             raise RuntimeError('Ledger integrity failure')
 
-def eligible(meta, run_id, segment, now):
+def eligible(meta, run_id, segment, now, *, continue_after_contest=False):
     if meta.get('schema') != 1 or meta.get('owner') != 'github':
         raise RuntimeError('Host handoff is not authorized')
     if meta.get('dirty') is not False:
         raise RuntimeError('Previous session requires private reconciliation')
-    if now.strftime('%Y-%m-%d') > meta.get('enabled_until', ''):
+    if not continue_after_contest and now.strftime('%Y-%m-%d') > meta.get('enabled_until', ''):
         raise RuntimeError('Paper validation authorization expired')
     return f'{now:%Y-%m-%d}:{segment}' not in meta.get('completed', [])
+
+def private_audit(data, output):
+    reports = data / 'reports'
+    reports.mkdir(exist_ok=True)
+    try:
+        result = subprocess.run([sys.executable, str(ROOT/'contest_audit.py'), '--db', str(data/'trades.db'),
+                                 '--output', str(reports/'latest-audit.json')],
+                                stdout=output, stderr=subprocess.STDOUT, timeout=60)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 class State:
     def __init__(self, folder):
@@ -133,7 +144,8 @@ def execute(segment):
         if now.strftime('%H:%M') >= deadline:
             print('Session window has ended; no orders submitted.')
             return 0
-        if not eligible(state.meta, run_id, segment, now):
+        if not eligible(state.meta, run_id, segment, now,
+                        continue_after_contest=os.getenv('PAPER_CONTINUE_AFTER_CONTEST') == 'true'):
             print('Session already completed; no orders submitted.')
             return 0
         state.meta.update(dirty=True, active_run=run_id, active_segment=segment)
@@ -169,6 +181,11 @@ def execute(segment):
                 shutil.copy2(data/'private-console.log', data/'logs'/'console-check.log')
                 state.publish(data, key)
             if segment != 'check':
+                if segment == 'pm':
+                    state.meta['last_audit_ok'] = private_audit(data, private_log)
+                    state.meta['last_audit_date'] = now.strftime('%Y-%m-%d')
+                    if not state.meta['last_audit_ok']:
+                        print('WARNING: private performance analysis needs review.')
                 # Save private stdout alongside the private logs, never upload public artifacts.
                 private_log.flush()
                 (data/'logs').mkdir(exist_ok=True)

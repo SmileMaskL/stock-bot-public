@@ -13,6 +13,7 @@ permissions:
   contents: read
 env:
   TZ: Asia/Seoul
+  PAPER_CONTINUE_AFTER_CONTEST: ${{ vars.PAPER_CONTINUE_AFTER_CONTEST }}
 concurrency:
   group: domestic-paper-single-owner
   cancel-in-progress: false
