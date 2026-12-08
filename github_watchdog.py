@@ -14,15 +14,26 @@ KST=ZoneInfo('Asia/Seoul')
 BAD={'failure','cancelled','timed_out','action_required','startup_failure','stale'}
 
 
-def queue_snapshot_fills(db_path,key,base,*,active):
+def queue_snapshot_fills(db_path,key,base,*,active,now=None):
     from fill_alerts import queue_fills,NotificationLedgerAheadError
     try:
         queue_fills(db_path,key,base)
-    except NotificationLedgerAheadError:
+    except NotificationLedgerAheadError as exc:
         # The live runner can deliver a fill before its next five-minute DB
         # checkpoint. Never rewind the cursor or mistake a fresh snapshot for
         # the authoritative live DB. assess still checks age/interruption.
-        return [] if active else ['notification_cursor_ahead_of_closed_ledger']
+        if not active:
+            return ['notification_cursor_ahead_of_closed_ledger']
+        try:
+            advanced=datetime.fromisoformat(exc.cursor_advanced_at)
+            if advanced.tzinfo is None:
+                raise ValueError('Unzoned cursor timestamp')
+            age=((now or datetime.now(KST))-advanced).total_seconds()
+            if 0<=age<=720:
+                return []
+        except (AttributeError,TypeError,ValueError):
+            pass
+        return ['notification_cursor_checkpoint_gap_requires_review']
     except Exception:
         return ['private_fill_alert_queue_failed']
     return []
@@ -86,7 +97,7 @@ def inspect_private(now, heartbeat_close=time(15,20)):
     unpack_state((state/'ledger.enc').read_bytes(),data,os.environ['STATE_ENCRYPTION_KEY'])
     # Backup delivery for the currently running older runner and missed final notifications.
     queue_issues=queue_snapshot_fills(data/'trades.db',os.environ['STATE_ENCRYPTION_KEY'],base,
-        active=bool(meta.get('dirty')) and status in ('in_progress','queued','waiting','pending','requested'))
+        active=bool(meta.get('dirty')) and status=='in_progress',now=now)
     if queue_issues:
         return queue_issues
     heartbeat=None

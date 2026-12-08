@@ -6,9 +6,12 @@ from fill_alerts import NotificationLedgerAheadError
 
 
 def test_newer_live_fill_notice_can_precede_active_checkpoint(monkeypatch):
-    def ahead(*args):raise NotificationLedgerAheadError('synthetic')
+    def ahead(*args):
+        exc=NotificationLedgerAheadError('synthetic')
+        exc.cursor_advanced_at=(NOW-timedelta(minutes=1)).isoformat()
+        raise exc
     monkeypatch.setattr('fill_alerts.queue_fills',ahead)
-    assert queue_snapshot_fills('unused','unused','unused',active=True)==[]
+    assert queue_snapshot_fills('unused','unused','unused',active=True,now=NOW)==[]
     assert queue_snapshot_fills('unused','unused','unused',active=False)==['notification_cursor_ahead_of_closed_ledger']
 
 
@@ -16,6 +19,16 @@ def test_snapshot_race_exception_does_not_hide_other_notification_failures(monke
     def failure(*args):raise RuntimeError('synthetic')
     monkeypatch.setattr('fill_alerts.queue_fills',failure)
     assert queue_snapshot_fills('unused','unused','unused',active=True)==['private_fill_alert_queue_failed']
+
+
+def test_cursor_lag_grace_is_bounded_even_if_trading_checkpoint_is_fresh(monkeypatch):
+    for timestamp in (None,(NOW-timedelta(minutes=13)).isoformat(),(NOW+timedelta(seconds=1)).isoformat(),'invalid'):
+        def ahead(*args):
+            exc=NotificationLedgerAheadError('synthetic')
+            if timestamp is not None:exc.cursor_advanced_at=timestamp
+            raise exc
+        monkeypatch.setattr('fill_alerts.queue_fills',ahead)
+        assert queue_snapshot_fills('unused','unused','unused',active=True,now=NOW)==['notification_cursor_checkpoint_gap_requires_review']
 
 NOW=datetime(2026,12,7,10,tzinfo=ZoneInfo('Asia/Seoul'))
 ACTIVE={'owner':'github','dirty':True,'completed':[]}

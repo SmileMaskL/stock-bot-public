@@ -32,7 +32,13 @@ def queue_fills(db_path, key, temp_root):
         git(Path(tmp),'clone','--depth','1','--single-branch','--branch','paper-alerts',
             f'git@github.com:{STATE_REPO}.git',str(folder))
         cursor=json.loads((folder/'cursor.json').read_text())
-        rows,maximum=pending_fills(db_path,cursor)
+        try:
+            rows,maximum=pending_fills(db_path,cursor)
+        except NotificationLedgerAheadError as exc:
+            # Bound checkpoint-lag grace to the cursor-changing commit, not to
+            # a freshly published (potentially regressed) trading checkpoint.
+            exc.cursor_advanced_at=git(folder,'log','-1','--format=%cI','--','cursor.json').decode().strip()
+            raise
         if not rows: return maximum
         event_id=hashlib.sha256((cursor['account']+':'+','.join(str(r['id']) for r in rows)).encode()).hexdigest()
         payload={'schema':1,'event_id':event_id,'test':False,'fills':rows}
