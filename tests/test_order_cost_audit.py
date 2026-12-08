@@ -39,3 +39,55 @@ def test_unidentified_fill_prevents_complete_reconciliation():
     missing=fill();missing['odno']=''
     r=reconcile([fill(2),missing],evidence(),account_scope='synthetic-account')
     assert r['unidentified_execution_rows']==1 and r['status']=='incomplete'
+
+
+def daily(**changes):
+    from broker_costs import daily_costs
+    row=daily_costs(dict(thdt_tlex_amt='1.20',thdt_buy_amt='200',thdt_sll_amt='0'))
+    row['trade_date']='20260102'
+    row.update(changes)
+    return row
+
+
+def check_daily(observations, supplied=None):
+    return reconcile([fill(2)],supplied or evidence(),account_scope='synthetic-account',
+                     daily_observations=observations)['daily_cross_check']
+
+
+def test_daily_match_remains_provisional_not_settlement_proof():
+    r=check_daily([daily()])
+    assert r['all_observed_days_match']
+    assert not r['final_settlement_verified']
+    assert r['days'][0]['cost_difference_krw']=='0.00'
+
+
+@pytest.mark.parametrize('changes,status',[
+    ({'reported_daily_total_cost_krw':'1.21'},'daily_cost_mismatch'),
+    ({'reported_daily_buy_amount_krw':'201'},'daily_notional_mismatch'),
+    ({'reported_daily_sell_amount_krw':'50'},'daily_notional_mismatch'),
+    ({'reported_daily_total_cost_krw':None},'invalid_daily_observation'),
+    ({'reported_daily_total_cost_krw':'NaN'},'invalid_daily_observation'),
+])
+def test_daily_cost_and_turnover_mismatches_cannot_pass(changes,status):
+    r=check_daily([daily(**changes)])
+    assert not r['all_observed_days_match']
+    assert r['days'][0]['status']==status
+
+
+def test_daily_duplicates_are_not_summed_or_arbitrarily_selected():
+    r=check_daily([daily(),daily()])
+    assert r['days'][0]['status']=='ambiguous_daily_observations'
+    assert not r['all_observed_days_match']
+
+
+def test_missing_day_and_incomplete_order_costs_cannot_pass():
+    assert check_daily([])['days'][0]['status']=='missing_daily_observation'
+    r=check_daily([daily()],evidence(tax=None))
+    assert r['days'][0]['status']=='incomplete_order_cost_coverage'
+    assert not r['all_observed_days_match']
+
+
+def test_zero_actual_cost_is_valid_but_missing_cost_is_not_zero():
+    r=check_daily([daily(reported_daily_total_cost_krw='0')],evidence(commission='0',tax='0'))
+    assert r['all_observed_days_match']
+    assert not reconcile([],daily_observations=[])['daily_cross_check']['all_observed_days_match']

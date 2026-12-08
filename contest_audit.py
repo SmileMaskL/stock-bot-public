@@ -33,7 +33,7 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23, cost_evidence=None):
     kinds = sorted({t.kind for t in net})
     observation=readiness(rows, daily, cost_pct=cost_pct, balances=balances)
     observation['active_capital_policy']=capital_policy
-    observation['order_cost_reconciliation']=reconcile(rows,cost_evidence,account_scope=account_scope)
+    observation['order_cost_reconciliation']=reconcile(rows,cost_evidence,account_scope=account_scope,daily_observations=costs)
     return {
         'contest_end_date_user_reported': end_date,
         'rank_user_reported': None,
