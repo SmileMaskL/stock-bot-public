@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import math
 import os
 import re
@@ -249,6 +250,19 @@ class TradingBot:
             for cand in c.extra_candidates:
                 if cand["code"] not in codes:
                     codes.append(cand["code"])
+        if self.cfg.raw.get('news_selection',{}).get('enabled'):
+            from news_selection import select_candidates
+            now=self.clock()
+            last_ok=getattr(self.dart,'last_ok',None)
+            pause=self.market_news.pause_reason(now) if self.market_news else 'Macro news unavailable'
+            try:
+                rows=self.db.disclosures_since((now-timedelta(days=1)).strftime('%Y%m%d'),codes)
+                selection=select_candidates(codes,rows,now,last_ok=last_ok,macro_pause=pause)
+                self.db.set_meta('news_selection:'+trade_date,json.dumps(selection,ensure_ascii=False))
+                return [r['code'] for r in selection['candidates']]
+            except Exception as exc:
+                self._handle_error('news_selection',exc)
+                return []
         return codes
 
     def on_ai_update(self, c: Consensus) -> None:
@@ -418,6 +432,9 @@ class TradingBot:
         if sig != self._last_balance_sig or mono - self._last_balance_snap >= 300:
             self._last_balance_snap = mono
             self.db.record_balance(bal["cash"], bal["total_equity"], bal["holdings"], trade_date=trade_date)
+            if bal.get('broker_costs'):
+                self.db.set_meta('broker_costs:'+trade_date,json.dumps(
+                    {**bal['broker_costs'],'observed_at':self.clock().isoformat(),'trade_date':trade_date}))
             if self._last_balance_sig is not None and sig != self._last_balance_sig:  # 5분 정기 스냅샷은 로그 생략
                 self.log.info("잔고 변동: 예수금 %.0f원, 총평가 %.0f원, 보유 %s", bal["cash"], bal["total_equity"],
                               [(h["code"], h["qty"]) for h in bal["holdings"]])
@@ -600,6 +617,7 @@ class TradingBot:
             now = self.clock()
             return (self._running and self.risk.is_market_open(now) and is_entry_time(now, self.params)
                     and not self.risk.is_kill_switch(trade_date)
+                    and (not self.cfg.raw.get('news_selection',{}).get('enabled') or code in self._scan_codes(trade_date))
                     and (self.market_news is None or not self.market_news.pause_reason(now))
                     and self._ai_allows(trade_date, code, require_strong))
         return guard
@@ -749,6 +767,12 @@ class TradingBot:
         if limit_price is not None and (side != 'BUY' or not math.isfinite(limit_price)
                                        or limit_price <= 0 or limit_price > ref_price):
             return SKIPPED
+        if side == 'BUY' and self.cfg.raw.get('news_selection',{}).get('enabled'):
+            if code not in self._scan_codes(trade_date):
+                return SKIPPED
+            selection=json.loads(self.db.get_meta('news_selection:'+trade_date) or '{}')
+            evidence=next((r.get('evidence',[]) for r in selection.get('candidates',[]) if r['code']==code),[])
+            reason += ' / 뉴스선정 '+selection.get('as_of','unknown')+' DART '+','.join(evidence[:10])
         if side == 'BUY' and self.risk.capital:
             allowed, why = self.risk.capital.allow_entry(trade_date,self.params.take_profit_pct,is_real=self.cfg.is_real)
             if not allowed:
@@ -1245,6 +1269,9 @@ class TradingBot:
             end_equity = final_bal["total_equity"]
             # 최종 잔고를 스냅샷으로 저장 → CSV 와 HTML 매매일지가 같은 '마감 확정' 금액/보유현황을 사용
             self.db.record_balance(final_bal["cash"], end_equity, final_bal["holdings"], trade_date=trade_date)
+            if final_bal.get('broker_costs'):
+                self.db.set_meta('broker_costs:'+trade_date,json.dumps(
+                    {**final_bal['broker_costs'],'observed_at':self.clock().isoformat(),'trade_date':trade_date}))
         except KISAPIError as exc:
             self._handle_error("report_balance", exc)
         unsettled = [o for o in self.db.open_orders() if o["trade_date"] == trade_date]

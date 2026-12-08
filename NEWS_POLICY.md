@@ -27,3 +27,13 @@ https://www.federalreserve.gov/feeds/feeds.htm
 https://www.ecb.europa.eu/home/html/rss.en.html
 https://www.bok.or.kr/static/view/popup/rss_popup.html
 https://opendart.fss.or.kr/
+
+
+2026-12-08 종목 선정 보완:
+- 새 서버 실행은 Fed/ECB/BOK 거시 뉴스 상태와 DART 최근 공시를 결합한다.
+- 기존 감시 종목 내에서 최근 긍정 공시 종목을 먼저 평가하고 최근 악재 종목을 제외한다.
+- 공시 제목 분류는 기업가치 분석이나 수익 예측이 아니다. 종목 추가/진입 조건 우회/수량 증가는 하지 않는다.
+- DART 수집이 15분 넘게 지연되거나 거시 뉴스가 미확인일 때 신규 진입을 보류한다. 청산은 유지한다.
+- 후보 관측은 비공개 DB meta에, 실제 매수 판단에 사용한 시각/공시 번호는 주문 사유에 남긴다.
+- 전 세계 모든 뉴스, 유료 통신사 원문, 종목별 실적 정량 분석까지 수집하는 기능은 아니다.
+- 기존 보호 중단을 해제하거나 주문을 강제해 성과 표본을 만들지 않는다.

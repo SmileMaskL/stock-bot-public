@@ -23,6 +23,8 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
         has_meta=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
         policy_row=db.execute("SELECT value FROM meta WHERE key='capital_policy_v1'").fetchone() if has_meta else None
         capital_policy=json.loads(policy_row[0]) if policy_row else None
+        costs=[json.loads(r[0]) for r in db.execute("SELECT value FROM meta WHERE key LIKE 'broker_costs:%'")] if has_meta else []
+        selections=[json.loads(r[0]) for r in db.execute("SELECT value FROM meta WHERE key LIKE 'news_selection:%'")] if has_meta else []
     gross = build_round_trips(rows, 0)
     net = build_round_trips(rows, cost_pct)
     kinds = sorted({t.kind for t in net})
@@ -42,6 +44,8 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
         'daily_account_reports': daily,
         'live_readiness_observation': observation,
         'strategy_comparison': review(rows, cost_pct),
+        'broker_cost_observations': costs,
+        'news_selection_observations': selections,
         'limitations': ['Estimated costs are not broker settlement amounts.',
                        'Small sample; historical filter comparisons do not establish future returns.',
                        'Daily reports may omit the active session; this is not a live balance query.',

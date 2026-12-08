@@ -1,0 +1,17 @@
+# 증권사 비용 관측
+
+공식 잔고조회 output2의 thdt_tlex_amt(금일제비용금액), thdt_buy_amt,
+thdt_sll_amt를 읽어 비공개 DB meta에 날짜별 최신 관측을 저장한다.
+Decimal로 원문 금액을 검증하며, 누락/비정상은 0원으로 바꾸지 않는다.
+이는 당일 누적 합계이므로 조회 횟수만큼 더하지 않는다.
+계좌 평가금액 변화로 계산하는 계좌 손익에서 다시 차감하지 않는다.
+거래별 추정 순손익과 증권사 비용 관측은 별도 항목이다.
+
+당일 합계만으로 매수/매도 수수료율, 세율, 종목별 비용을 역산해 확정하지 않는다.
+장중 관측은 최종 결제 검증이 아니다. 계좌별 요율/정산자료 대사 전에는
+broker_rates_verified를 true로 바꾸지 않고 보수적 진입 가정을 유지한다.
+공식 기간별 손익 예제의 실전 TR_ID를 모의 서버용으로 추측하거나 실전 계좌로 전환하지 않는다.
+
+근거:
+https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_balance/chk_inquire_balance.py
+https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_period_trade_profit/inquire_period_trade_profit.py

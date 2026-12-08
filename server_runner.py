@@ -18,6 +18,7 @@ def prepare_config(source: Path, data_dir: Path) -> Path:
     raw['document']['dir'] = str(data_dir / 'journal')
     raw['ai']['enabled'] = False
     raw['ai']['provider'] = 'api'
+    raw['news_selection']={'enabled':True}
     raw['free_news'] = {'enabled': True, 'require_fresh': True}
     raw['strategy']['bounded_entry_orders'] = True
     # User's 0.5% goals; 0.15 percentage-point reserve is a planning margin,

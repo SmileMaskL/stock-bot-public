@@ -670,7 +670,9 @@ class KISClient:
             raise KISAPIError("BAD_BALANCE", f"잔고 금액이 음수입니다: cash={cash}, total={total}")
         if total == 0 and (cash > 0 or holdings):
             raise KISAPIError("BAD_BALANCE", "총평가금액이 0 인데 예수금/보유종목이 있습니다(불완전 응답).")
-        return {"cash": cash, "d2_cash": d2_cash, "total_equity": total, "holdings": holdings}
+        from broker_costs import daily_costs
+        return {"cash": cash, "d2_cash": d2_cash, "total_equity": total, "holdings": holdings,
+                "broker_costs":daily_costs(summary)}
 
     def get_orderable_cash(self, code: str, price: float) -> dict[str, int | None]:
         """주문가능현금 / 미수없는 매수가능수량. 필드가 없으면 None (0 과 구분)."""
