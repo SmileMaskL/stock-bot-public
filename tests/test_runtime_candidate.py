@@ -18,7 +18,8 @@ def test_candidate_excludes_tests_state_secrets_and_experimental_commands(tmp_pa
     with zipfile.ZipFile(target) as archive:
         names=archive.namelist()
         assert not any(n.endswith(('.db','.enc','.yaml','.log')) or n.startswith(('.env','tests/','experiments/')) for n in names)
-        assert not any(n in names for n in ('backtest.py','order_cli.py','github_paper_runner.py'))
+        assert not any(n in names for n in ('backtest.py','order_cli.py','github_paper_runner.py',
+                                            'session_rehearsal.py','rehearsal_recovery.py'))
         assert 'pytest' not in archive.read('requirements.txt').decode()
         main=archive.read('main.py').decode()
         assert '--test-order' not in main and '--ai-test' not in main

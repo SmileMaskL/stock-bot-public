@@ -54,6 +54,9 @@ def evaluate(now, *, session_name, venue, trading_day, verified_sessions,
 def apply_cumulative_fill(holdings, order, cumulative_qty):
     """Idempotent synthetic cumulative-fill application, including replay/restart."""
     last = order.get('filled_qty',0)
+    values = [last,order['qty'],*holdings.values()]
+    if any(isinstance(v,bool) or not isinstance(v,int) or v<0 for v in values) or order['qty']==0:
+        raise ValueError('Invalid persisted quantity')
     if isinstance(cumulative_qty,bool) or not isinstance(cumulative_qty,int):
         raise ValueError('Invalid cumulative quantity')
     if not 0 <= last <= cumulative_qty <= order['qty']:
