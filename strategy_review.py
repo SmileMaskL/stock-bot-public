@@ -53,6 +53,39 @@ def summarize(trades):
             'net_winners':sum(t['estimated_net_pnl']>0 for t in trades)}
 
 
+
+def performance_evidence(trades):
+    """Closed-trade diagnostics only, not portfolio drawdown or proof of alpha."""
+    net = [t['estimated_net_pnl'] for t in trades]
+    gains = sum(max(0, p) for p in net)
+    losses = -sum(min(0, p) for p in net)
+    streak = longest = 0
+    for p in net:
+        streak = streak + 1 if p < 0 else 0
+        longest = max(longest, streak)
+    scenarios = []
+    for bps in (0, 10, 30):
+        # Additional execution cost on both entry and exit notionals.
+        stressed = sum(t['estimated_net_pnl'] -
+                       (t['entry_notional'] + t['sale_notional'])*bps/10000 for t in trades)
+        scenarios.append({'extra_cost_bps_each_side':bps,
+                          'estimated_net_pnl':round(stressed, 2) if trades else None})
+    return {'closed_trades':len(trades),
+            'win_rate_pct':round(sum(p>0 for p in net)/len(net)*100, 2) if net else None,
+            'mean_net_pnl':round(sum(net)/len(net), 2) if net else None,
+            'profit_factor':round(gains/losses, 4) if losses else None,
+            'profit_factor_status':'measured' if losses else 'no_loss_denominator' if net else 'no_samples',
+            'max_consecutive_losses':longest if net else None,
+            'worst_closed_trade_net_pnl':round(min(net),2) if net else None,
+            'cost_sensitivity':scenarios,
+            'account_max_drawdown_pct':None,
+            'out_of_sample_verified':False, 'live_profitability_verified':False,
+            'limitations':['Estimated fees; extra-cost scenarios are diagnostics, not measured slippage.',
+                          'Closed trades omit unrealized losses; account drawdown is not inferred.',
+                          'Date-based cohorts may contain different source/policy versions.',
+                          'No independent holdout, benchmark or market-regime validation is implied.']}
+
+
 def review(rows, cost_pct=0.23):
     trades = episodes(rows,cost_pct)
     before = [t for t in trades if t['open_date'] < COHORT_START]
@@ -66,6 +99,7 @@ def review(rows, cost_pct=0.23):
                 'all_baseline':summarize(before), 'exclude_ai_momentum':summarize(technical),
                 'exclude_ai_and_over_1pct_chase':summarize(guarded)},
             'completed_episodes':trades,
+            'performance_evidence':performance_evidence(after),
             'limitations':[
                 'Replay selects recorded trades only; misses rejected opportunities and capital redeployment.',
                 'Recorded exit price/quantity is held fixed; not an executable full-portfolio simulation.',

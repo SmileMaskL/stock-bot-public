@@ -31,3 +31,26 @@ def test_partial_fills_make_one_completed_episode():
     r=review(rows)
     assert r['baseline_before_20261208']['trades']==1
     assert r['baseline_before_20261208']['gross_pnl']==-20
+
+
+def test_empty_performance_not_reported_as_zero_risk_or_infinite_profit():
+    r=review([])['performance_evidence']
+    assert r['profit_factor'] is None and r['win_rate_pct'] is None
+    assert r['account_max_drawdown_pct'] is None
+    assert all(s['estimated_net_pnl'] is None for s in r['cost_sensitivity'])
+
+
+def test_additional_costs_can_turn_gross_winner_into_net_loss():
+    r=review(pair('20261208',pnl=0.4))['performance_evidence']
+    scenarios=r['cost_sensitivity']
+    assert scenarios[0]['estimated_net_pnl']>0
+    assert scenarios[-1]['estimated_net_pnl']<0
+    assert not r['live_profitability_verified']
+
+
+def test_losses_and_profit_factor_are_closed_trade_diagnostics():
+    r=review(pair('20261208',pnl=-3)+pair('20261209',pnl=-2)+pair('20261210',pnl=6))['performance_evidence']
+    assert r['max_consecutive_losses']==2
+    assert r['win_rate_pct']==33.33
+    assert r['profit_factor']>0
+    assert r['account_max_drawdown_pct'] is None

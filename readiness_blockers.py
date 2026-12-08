@@ -4,6 +4,20 @@ These are open review requirements, not automatically observed failures.
 Closing one requires reviewed evidence, not a larger database or passing CI.
 """
 REVIEW_VERSION = '2026-12-08-v1'
+SCORE_POLICY = {
+    'version':'profitability-stability-v1',
+    'scale_max':10,
+    'weights':{'profitability':4, 'stability':4, 'execution_integration':2},
+    'minimum_fraction_in_each_category':0.9,
+    'critical_gates':['net_out_of_sample_profitability', 'user_loss_limit_verified',
+                      'order_reconciliation_and_recovery', 'live_session_integration',
+                      'independent_monitoring'],
+    'evidence_required':['source_commit', 'strategy_version', 'account_scope',
+                         'observation_period', 'acceptance_criteria', 'reviewed_results'],
+    'missing_evidence':'unmeasured_not_passed',
+    'live_authorized':False,
+    'meaning':'Internal acceptance rubric; not expected return, safety probability or profit guarantee',
+}
 REQUIREMENTS = (
     ('broker', '주문·체결 대사', '모의 DB만으로 증권사 주문별 일치를 입증할 수 없음',
      '매수·매도·부분체결·취소·응답 유실의 주문별 증권사 결과와 DB 일치 증거'),
@@ -28,6 +42,7 @@ def assessment_requirements():
         'overall_score_out_of_10': None,
         'implementation_completion_pct': None,
         'score_status': 'unmeasured',
+        'score_policy': SCORE_POLICY,
         'requirements': [dict(id=i, title=t, reason=r, acceptance=a, status='not_verified')
                          for i, t, r, a in REQUIREMENTS],
     }
@@ -37,6 +52,9 @@ def blocker_lines():
     return [
         '', '## 실전 전환 미완료 원인과 해소 조건', '',
         '종합 점수·제작 완성도: 미측정. 9/10 또는 90% 이상이라는 검증 근거가 없습니다.',
+        '평가 배점: 수익성 4점 + 안정성 4점 + 실행 통합 2점. 내부 검토 기준이며 수익 보장이 아닙니다.',
+        '9점 이상 판정에는 각 영역도 90% 이상이고 필수 검증이 모두 충족되어야 합니다. 사용자 실전 승인은 별도입니다.',
+        '수익성: 비용 차감 독립 성과·비교 기준·비용 민감도·시장 환경별 재현성. 안정성: 계좌 낙폭·손실 한도·대사/복구·감시.',
         '아래는 검토가 필요한 항목이며 당일 장애 발생 목록이 아닙니다. 뉴스 수집·DB 증가·테스트 통과만으로 완료 처리하지 않습니다.',
         '', '| 항목 | 미완료 원인 | 해소에 필요한 근거 |', '| --- | --- | --- |',
         *[f'| {t} | {r} | {a} |' for _, t, r, a in REQUIREMENTS],

@@ -10,7 +10,7 @@ import argparse
 
 ROOT = Path(__file__).resolve().parent
 EXCLUDED = {'backtest', 'order_cli', 'github_paper_runner', 'github_watchdog',
-            'fill_alerts', 'server_runner', 'build_runtime_candidate'}
+            'fill_alerts', 'server_runner', 'build_runtime_candidate', 'session_rehearsal'}
 
 
 class RuntimeOnly(ast.NodeTransformer):
