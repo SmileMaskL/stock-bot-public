@@ -8,6 +8,10 @@ from contextlib import closing
 from cryptography.fernet import Fernet
 from github_paper_runner import git, STATE_REPO
 
+
+class NotificationLedgerAheadError(RuntimeError):
+    """Notification cursor is newer than this ledger; never rewind it."""
+
 def pending_fills(db_path, cursor):
     with closing(sqlite3.connect(Path(db_path).resolve().as_uri()+'?mode=ro',uri=True)) as db:
         db.row_factory=sqlite3.Row
@@ -16,7 +20,7 @@ def pending_fills(db_path, cursor):
             raise RuntimeError('Notification account must be explicitly initialized')
         maximum=db.execute('SELECT coalesce(max(id),0) FROM executions').fetchone()[0]
         if maximum<cursor['last_execution_id']:
-            raise RuntimeError('Notification ledger reset requires review')
+            raise NotificationLedgerAheadError('Notification ledger reset requires review')
         rows=[dict(r) for r in db.execute('SELECT id,ts,trade_date,code,side,qty,price FROM executions WHERE id>? ORDER BY id',
                                           (cursor['last_execution_id'],))]
         return rows,maximum

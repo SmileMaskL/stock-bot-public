@@ -1,6 +1,21 @@
 from datetime import datetime,timedelta,time
 from zoneinfo import ZoneInfo
 from github_watchdog import assess
+from github_watchdog import queue_snapshot_fills
+from fill_alerts import NotificationLedgerAheadError
+
+
+def test_newer_live_fill_notice_can_precede_active_checkpoint(monkeypatch):
+    def ahead(*args):raise NotificationLedgerAheadError('synthetic')
+    monkeypatch.setattr('fill_alerts.queue_fills',ahead)
+    assert queue_snapshot_fills('unused','unused','unused',active=True)==[]
+    assert queue_snapshot_fills('unused','unused','unused',active=False)==['notification_cursor_ahead_of_closed_ledger']
+
+
+def test_snapshot_race_exception_does_not_hide_other_notification_failures(monkeypatch):
+    def failure(*args):raise RuntimeError('synthetic')
+    monkeypatch.setattr('fill_alerts.queue_fills',failure)
+    assert queue_snapshot_fills('unused','unused','unused',active=True)==['private_fill_alert_queue_failed']
 
 NOW=datetime(2026,12,7,10,tzinfo=ZoneInfo('Asia/Seoul'))
 ACTIVE={'owner':'github','dirty':True,'completed':[]}

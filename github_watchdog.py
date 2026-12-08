@@ -13,6 +13,20 @@ from github_paper_runner import git, unpack_state, PUBLIC_REPO, STATE_REPO
 KST=ZoneInfo('Asia/Seoul')
 BAD={'failure','cancelled','timed_out','action_required','startup_failure','stale'}
 
+
+def queue_snapshot_fills(db_path,key,base,*,active):
+    from fill_alerts import queue_fills,NotificationLedgerAheadError
+    try:
+        queue_fills(db_path,key,base)
+    except NotificationLedgerAheadError:
+        # The live runner can deliver a fill before its next five-minute DB
+        # checkpoint. Never rewind the cursor or mistake a fresh snapshot for
+        # the authoritative live DB. assess still checks age/interruption.
+        return [] if active else ['notification_cursor_ahead_of_closed_ledger']
+    except Exception:
+        return ['private_fill_alert_queue_failed']
+    return []
+
 def api(path):
     request=Request('https://api.github.com/repos/'+PUBLIC_REPO+'/'+path,
                     headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],
@@ -71,11 +85,10 @@ def inspect_private(now, heartbeat_close=time(15,20)):
     data=base/'data'
     unpack_state((state/'ledger.enc').read_bytes(),data,os.environ['STATE_ENCRYPTION_KEY'])
     # Backup delivery for the currently running older runner and missed final notifications.
-    from fill_alerts import queue_fills
-    try:
-        queue_fills(data/'trades.db',os.environ['STATE_ENCRYPTION_KEY'],base)
-    except Exception:
-        return ['private_fill_alert_queue_failed']
+    queue_issues=queue_snapshot_fills(data/'trades.db',os.environ['STATE_ENCRYPTION_KEY'],base,
+        active=bool(meta.get('dirty')) and status in ('in_progress','queued','waiting','pending','requested'))
+    if queue_issues:
+        return queue_issues
     heartbeat=None
     log=data/'logs'/f'bot_{now:%Y%m%d}.log'
     if log.exists():
