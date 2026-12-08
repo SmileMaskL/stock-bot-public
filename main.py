@@ -749,6 +749,18 @@ class TradingBot:
         if limit_price is not None and (side != 'BUY' or not math.isfinite(limit_price)
                                        or limit_price <= 0 or limit_price > ref_price):
             return SKIPPED
+        if side == 'BUY' and self.risk.capital:
+            allowed, why = self.risk.capital.allow_entry(trade_date,self.params.take_profit_pct,is_real=self.cfg.is_real)
+            if not allowed:
+                self.log.info('신규 진입 비용/자본 보호: %s',why)
+                return SKIPPED
+            equity=self.risk.capital.latest_equity
+            budget=min(equity*self.risk.max_position_pct/100,
+                       self.risk.capital.position_budget(trade_date,equity,self.risk.max_positions))
+            if not math.isfinite(ref_price) or ref_price<=0 or qty*ref_price*(1+self.risk.fee_buffer_pct/100)>budget+1e-6:
+                self.log.info('신규 진입 자본 위험 예산 초과')
+                return SKIPPED
+            reason += ' / capital_guard_v1 (unverified cost assumptions)'
         order_type = 'LIMIT' if limit_price is not None else 'MARKET'
         if side == "BUY" and not self.risk.lock.acquire(code, "BUY"):
             self.log.info("주문 잠금 중 → 중복 매수 차단: %s", code)
@@ -767,6 +779,11 @@ class TradingBot:
             # 응답 유실 주문을 체결조회 접수시각과 정확히 매칭)
             if not check():
                 return False
+            if side == 'BUY' and self.risk.capital:
+                allowed, _ = self.risk.capital.allow_entry(trade_date,self.params.take_profit_pct,
+                    is_real=self.cfg.is_real,exclude_order_id=order_id)
+                if not allowed:
+                    return False
             try:
                 self.db.mark_order_sent(order_id, self.clock())
             except Exception as exc:  # noqa: BLE001 - 대사 근거를 저장하지 못하면 전송 금지

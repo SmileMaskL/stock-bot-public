@@ -17,7 +17,7 @@ import zipfile
 
 from build_runtime_candidate import ROOT, build
 
-SELECT = 'uncertain or partial or duplicate or cancel or kill_switch or restart or bounded or limit or timeout or journal'
+SELECT = 'uncertain or partial or duplicate or cancel or kill_switch or restart or bounded or limit or timeout or journal or capital'
 
 
 def verify(output):
@@ -41,6 +41,9 @@ def verify(output):
         journal_tests=(ROOT/'tests'/'test_order_journal_gate.py').read_text(encoding='utf-8')
         (runtime/'test_order_journal_gate.py').write_text(
             journal_tests.replace('from test_bot import', 'from test_candidate_acceptance import'), encoding='utf-8')
+        capital_tests=(ROOT/'tests'/'test_capital_guard.py').read_text(encoding='utf-8')
+        (runtime/'test_capital_guard.py').write_text(
+            capital_tests.replace('from test_bot import','from test_candidate_acceptance import'), encoding='utf-8')
         (runtime/'conftest.py').write_text('''import socket
 from pathlib import Path
 import pytest
@@ -60,7 +63,7 @@ def prohibit_external_network(monkeypatch):
 ''',encoding='utf-8')
         env={k:v for k,v in os.environ.items() if not k.startswith(('KIS_','ANTHROPIC_','OPENAI_','DART_','STATE_','GH_','GITHUB_'))}
         env.pop('PYTHONPATH',None)
-        p=subprocess.run([sys.executable,'-m','pytest','-q','test_candidate_acceptance.py','test_order_journal_gate.py','-k',SELECT,
+        p=subprocess.run([sys.executable,'-m','pytest','-q','test_candidate_acceptance.py','test_order_journal_gate.py','test_capital_guard.py','-k',SELECT,
                           '--junitxml=acceptance.xml','--basetemp='+str(base/'pytest')],
                          cwd=runtime,env=env,capture_output=True,timeout=180)
         report={'status':'failed' if p.returncode else 'passed','live_approved':False,

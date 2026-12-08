@@ -301,6 +301,12 @@ def validate_config(raw: dict[str, Any]) -> None:
     _num(r, "max_positions", "risk.max_positions", 1, 100, integer=True)
     _num(r, "fee_buffer_pct", "risk.fee_buffer_pct", 0, 10)
     _num(r, "order_timeout_sec", "risk.order_timeout_sec", 10, 3600)
+    if r.get('capital_protection',{}).get('enabled'):
+        from capital_guard import validate as validate_capital
+        try:
+            validate_capital(r['capital_protection'])
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
     # API
     _num(api, "max_retries", "api.max_retries", 0, 3, integer=True)
     _num(api, "backoff_base_sec", "api.backoff_base_sec", 0, 60)

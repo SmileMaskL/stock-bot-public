@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import holidays
 
 from logger import TradeRecorder, get_logger
+from capital_guard import CapitalGuard
 
 KST = ZoneInfo("Asia/Seoul")
 
@@ -89,6 +90,8 @@ class RiskManager:
         self.extra_holidays = {datetime.strptime(str(d), "%Y-%m-%d").date()
                                for d in (market_cfg.get("extra_holidays") or [])}
         self.max_entries_per_day = int((strategy_cfg or {}).get("max_entries_per_code_per_day", 1))
+        policy=risk_cfg.get('capital_protection') or {}
+        self.capital=CapitalGuard(policy,recorder) if policy.get('enabled') else None
         self.lock = OrderLock()
 
     # ------------------------------------------------------------------
@@ -126,6 +129,8 @@ class RiskManager:
 
     def check_daily_loss(self, trade_date: str, equity: float) -> bool:
         """한도 도달 시 Kill-Switch 를 DB 에 영구 기록하고 True 반환 (이미 발동된 경우도 True)."""
+        if self.capital and self.capital.observe(trade_date,equity):
+            return True
         state = self.recorder.get_daily_state(trade_date)
         if state.get("kill_switch"):
             return True
@@ -151,6 +156,10 @@ class RiskManager:
         if orderable_cash <= 0:
             return SizingResult(0, "주문가능금액 부족(0원)")
         budget = min(total_equity * self.max_position_pct / 100.0, orderable_cash)
+        if self.capital:
+            if self.capital.latest_equity is None:
+                return SizingResult(0, 'Capital observation unavailable')
+            budget=min(budget,self.capital.position_budget(self.capital.day,total_equity,self.max_positions))
         unit_cost = price * (1 + max(0.0, self.fee_buffer_pct) / 100.0)
         if unit_cost <= 0 or not math.isfinite(unit_cost) or not math.isfinite(budget):
             return SizingResult(0, "수량 계산 불가(비정상 값)")

@@ -12,6 +12,13 @@ def test_free_server_config(tmp_path):
     prepared = prepare_config(ROOT / 'config.yaml', tmp_path / 'state')
     cfg = load_config(prepared)
     assert cfg.mode == 'virtual'
+    assert cfg.risk['daily_loss_limit_pct']==0.5
+    assert cfg.risk['max_positions']==2
+    assert cfg.risk['max_position_pct']==5.0
+    policy=cfg.risk['capital_protection']
+    assert policy['enabled'] and policy['peak_scope']=='historical'
+    assert policy['drawdown_target_pct']==0.5 and policy['reserve_pct']==0.15
+    assert policy['broker_rates_verified'] is False
     assert cfg.ai['enabled'] is False
     assert cfg.ai['provider'] == 'api'
     assert cfg.path('db_file') == tmp_path / 'state' / 'trades.db'
