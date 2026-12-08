@@ -8,9 +8,10 @@ from pathlib import Path
 from trade_insights import build_round_trips
 from readiness import readiness
 from strategy_review import review
+from order_cost_audit import reconcile
 
 
-def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
+def audit(db_path, end_date='2026-12-20', cost_pct=0.23, cost_evidence=None):
     date.fromisoformat(end_date)
     if not 0 <= cost_pct <= 10:
         raise ValueError('Invalid estimated cost percentage')
@@ -23,6 +24,8 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
         has_meta=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
         policy_row=db.execute("SELECT value FROM meta WHERE key='capital_policy_v1'").fetchone() if has_meta else None
         capital_policy=json.loads(policy_row[0]) if policy_row else None
+        account_row=db.execute("SELECT value FROM meta WHERE key='account'").fetchone() if has_meta else None
+        account_scope=account_row[0] if account_row else None
         costs=[json.loads(r[0]) for r in db.execute("SELECT value FROM meta WHERE key LIKE 'broker_costs:%'")] if has_meta else []
         selections=[json.loads(r[0]) for r in db.execute("SELECT value FROM meta WHERE key LIKE 'news_selection:%'")] if has_meta else []
     gross = build_round_trips(rows, 0)
@@ -30,6 +33,7 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
     kinds = sorted({t.kind for t in net})
     observation=readiness(rows, daily, cost_pct=cost_pct, balances=balances)
     observation['active_capital_policy']=capital_policy
+    observation['order_cost_reconciliation']=reconcile(rows,cost_evidence,account_scope=account_scope)
     return {
         'contest_end_date_user_reported': end_date,
         'rank_user_reported': None,
@@ -59,8 +63,10 @@ if __name__ == '__main__':
     ap.add_argument('--end-date', default='2026-12-20')
     ap.add_argument('--cost-pct', type=float, default=0.23)
     ap.add_argument('--output')
+    ap.add_argument('--cost-evidence', help='Private normalized JSON; matching does not authenticate source')
     args = ap.parse_args()
-    result = json.dumps(audit(args.db, args.end_date, args.cost_pct), ensure_ascii=False, indent=2)
+    evidence=json.loads(Path(args.cost_evidence).read_text(encoding='utf-8')) if args.cost_evidence else None
+    result = json.dumps(audit(args.db, args.end_date, args.cost_pct, evidence), ensure_ascii=False, indent=2)
     if args.output:
         Path(args.output).write_text(result, encoding='utf-8')
     else:

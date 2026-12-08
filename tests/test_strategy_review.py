@@ -54,3 +54,12 @@ def test_losses_and_profit_factor_are_closed_trade_diagnostics():
     assert r['win_rate_pct']==33.33
     assert r['profit_factor']>0
     assert r['account_max_drawdown_pct'] is None
+
+
+def test_news_comparison_uses_order_marker_not_just_calendar_date():
+    old=pair('20261208',pnl=1)
+    news=pair('20261209',pnl=2)
+    news[0]['reason']+=' / 뉴스선정 synthetic'
+    r=review(old+news)['news_strategy_validation']
+    assert r['news_marked']['trades']==1 and r['without_news_marker']['trades']==1
+    assert not r['profitability_verified']

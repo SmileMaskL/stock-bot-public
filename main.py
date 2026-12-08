@@ -772,6 +772,7 @@ class TradingBot:
                 return SKIPPED
             selection=json.loads(self.db.get_meta('news_selection:'+trade_date) or '{}')
             evidence=next((r.get('evidence',[]) for r in selection.get('candidates',[]) if r['code']==code),[])
+            reason += ' / source_commit '+os.getenv('GITHUB_SHA','unknown')
             reason += ' / 뉴스선정 '+selection.get('as_of','unknown')+' DART '+','.join(evidence[:10])
         if side == 'BUY' and self.risk.capital:
             allowed, why = self.risk.capital.allow_entry(trade_date,self.params.take_profit_pct,is_real=self.cfg.is_real)

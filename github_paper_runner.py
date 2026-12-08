@@ -160,7 +160,7 @@ def execute(segment):
             print('Session already completed; no orders submitted.')
             return 0
         state.meta.update(dirty=True, active_run=run_id, active_segment=segment,
-                          log_timezone=os.getenv('TZ','UTC'))
+                          log_timezone=os.getenv('TZ','UTC'),session_source_commit=os.getenv('GITHUB_SHA','unknown'))
         state.publish()  # Must durably acquire ownership BEFORE starting any broker operation.
         args = ['--exit-at', deadline]
     stopped = False

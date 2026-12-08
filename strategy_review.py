@@ -100,6 +100,14 @@ def review(rows, cost_pct=0.23):
                 'exclude_ai_and_over_1pct_chase':summarize(guarded)},
             'completed_episodes':trades,
             'performance_evidence':performance_evidence(after),
+            'news_strategy_validation':{
+                'news_marked':summarize([t for t in after if ' / 뉴스선정 ' in t['entry_reason']]),
+                'without_news_marker':summarize([t for t in after if ' / 뉴스선정 ' not in t['entry_reason']]),
+                'status':'controlled_comparison_incomplete', 'profitability_verified':False,
+                'blocking_evidence':['Order-level settled costs not verified',
+                                     'No concurrent comparable baseline or out-of-sample market-regime coverage',
+                                     'Missing full intraday price paths for rejected candidates'],
+                'warning':'Observed groups, not causal A/B evidence; no marker does not prove news was absent'},
             'limitations':[
                 'Replay selects recorded trades only; misses rejected opportunities and capital redeployment.',
                 'Recorded exit price/quantity is held fixed; not an executable full-portfolio simulation.',

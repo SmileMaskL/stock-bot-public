@@ -15,3 +15,14 @@ broker_rates_verified를 true로 바꾸지 않고 보수적 진입 가정을 유
 근거:
 https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_balance/chk_inquire_balance.py
 https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_period_trade_profit/inquire_period_trade_profit.py
+
+
+주문별 대사:
+`contest_audit.py --cost-evidence <private-json>`은 정규화된 자료의 구조를 대조한다.
+JSON은 DB에 연결된 동일 account_scope와 orders 배열을 포함해야 한다.
+각 행은 trade_date, odno, code, side, filled_qty, filled_amount, commission, tax를 갖는다.
+수수료/세금은 금액이며 요율이 아니다. 부분체결은 주문·날짜·종목·방향별 합계와 대조한다.
+계좌 불일치, 중복 비용행, 수량/금액 불일치, 누락 비용은 매칭 실패다.
+가져온 자료가 맞아 보인다는 이유만으로 증권사 원본이나 최종 정산이 인증됐다고 간주하지 않는다.
+실제 원본이 없는 기본 자동 감사에서는 미확인 주문 수를 표시한다. 거래 DB를 수정하지 않는다.
+원본 자료 및 정규화 JSON은 비공개로만 보관하고 공개 저장소/로그에 올리지 않는다.
