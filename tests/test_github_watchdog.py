@@ -2,7 +2,17 @@ from datetime import datetime,timedelta,time
 from zoneinfo import ZoneInfo
 from github_watchdog import assess
 from github_watchdog import queue_snapshot_fills
-from fill_alerts import NotificationLedgerAheadError
+from fill_alerts import NotificationLedgerAheadError,NotificationLedgerIntegrityError
+
+
+def test_integrity_failure_never_receives_checkpoint_lag_grace(monkeypatch):
+    def failure(*args):
+        exc=NotificationLedgerIntegrityError('synthetic')
+        exc.cursor_advanced_at=NOW.isoformat()
+        raise exc
+    monkeypatch.setattr('fill_alerts.queue_fills',failure)
+    for active in (True,False):
+        assert queue_snapshot_fills('unused','unused','unused',active=active,now=NOW)==['notification_ledger_integrity_requires_review']
 
 
 def test_newer_live_fill_notice_can_precede_active_checkpoint(monkeypatch):

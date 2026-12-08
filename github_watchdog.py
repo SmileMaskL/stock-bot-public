@@ -15,9 +15,11 @@ BAD={'failure','cancelled','timed_out','action_required','startup_failure','stal
 
 
 def queue_snapshot_fills(db_path,key,base,*,active,now=None):
-    from fill_alerts import queue_fills,NotificationLedgerAheadError
+    from fill_alerts import queue_fills,NotificationLedgerAheadError,NotificationLedgerIntegrityError
     try:
         queue_fills(db_path,key,base)
+    except NotificationLedgerIntegrityError:
+        return ['notification_ledger_integrity_requires_review']
     except NotificationLedgerAheadError as exc:
         # The live runner can deliver a fill before its next five-minute DB
         # checkpoint. Never rewind the cursor or mistake a fresh snapshot for
