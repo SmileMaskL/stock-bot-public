@@ -1,0 +1,83 @@
+"""Exercise packaged runtime code with synthetic fixtures, never a broker.
+Test helpers/config are added only to a disposable verification directory.
+They are not written back into the candidate ZIP.
+"""
+import argparse
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+
+from build_runtime_candidate import ROOT, build
+
+SELECT = 'uncertain or partial or duplicate or cancel or kill_switch or restart or bounded or limit or timeout'
+
+
+def verify(output):
+    with tempfile.TemporaryDirectory(prefix='runtime-acceptance-') as tmp:
+        base=Path(tmp)
+        bundle=base/'candidate.zip'
+        manifest=build(bundle)
+        runtime=base/'runtime'; runtime.mkdir()
+        with zipfile.ZipFile(bundle) as archive:
+            archive.extractall(runtime)
+        for name,digest in manifest['files'].items():
+            assert hashlib.sha256((runtime/name).read_bytes()).hexdigest()==digest
+        # Fixtures, never production configuration or account data.
+        shutil.copy2(ROOT/'config.yaml',runtime/'config.yaml')
+        shutil.copy2(ROOT/'backtest.py',runtime/'backtest.py')
+        test_source=(ROOT/'tests'/'test_bot.py').read_text(encoding='utf-8')
+        original='ROOT = Path(__file__).resolve().parents[1]'
+        assert test_source.count(original)==1
+        test_source=test_source.replace(original,'ROOT = Path('+repr(str(runtime))+')')
+        (runtime/'test_candidate_acceptance.py').write_text(test_source,encoding='utf-8')
+        (runtime/'conftest.py').write_text('''import socket
+from pathlib import Path
+import pytest
+import main, kis_api, risk_manager, logger
+
+def pytest_sessionstart(session):
+    root=Path(__file__).resolve().parent
+    for module in (main,kis_api,risk_manager,logger):
+        assert Path(module.__file__).resolve().parent==root
+
+@pytest.fixture(autouse=True)
+def prohibit_external_network(monkeypatch):
+    def blocked(*args,**kwargs):
+        raise AssertionError('External network forbidden in candidate verification')
+    monkeypatch.setattr(socket.socket,'connect',blocked)
+    monkeypatch.setattr(socket.socket,'connect_ex',blocked)
+''',encoding='utf-8')
+        env={k:v for k,v in os.environ.items() if not k.startswith(('KIS_','ANTHROPIC_','OPENAI_','DART_','STATE_','GH_','GITHUB_'))}
+        env.pop('PYTHONPATH',None)
+        p=subprocess.run([sys.executable,'-m','pytest','-q','test_candidate_acceptance.py','-k',SELECT,
+                          '--junitxml=acceptance.xml','--basetemp='+str(base/'pytest')],
+                         cwd=runtime,env=env,capture_output=True,timeout=180)
+        report={'status':'failed' if p.returncode else 'passed','live_approved':False,
+                'network':'blocked','production_state_access':'none',
+                'candidate_sha256':hashlib.sha256(bundle.read_bytes()).hexdigest(),
+                'runtime_hashes':manifest['files'], 'selection':SELECT}
+        if (runtime/'acceptance.xml').exists():
+            suites=ET.parse(runtime/'acceptance.xml').getroot()
+            report['tests']=sum(int(s.get('tests',0)) for s in suites.iter('testsuite'))
+            report['failures']=sum(int(s.get('failures',0))+int(s.get('errors',0)) for s in suites.iter('testsuite'))
+        Path(output).write_text(json.dumps(report,indent=2),encoding='utf-8')
+        if p.returncode:
+            print(p.stdout.decode(errors='replace'))
+            print(p.stderr.decode(errors='replace'))
+        else:
+            print(f"Packaged runtime acceptance passed: {report.get('tests')} cases; no broker access.")
+        return p.returncode
+
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output',default='candidate-acceptance.json')
+    raise SystemExit(verify(parser.parse_args().output))

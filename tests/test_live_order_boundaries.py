@@ -4,6 +4,7 @@ import pytest
 from test_bot import FakeClient, make_bot, uptrend_bars
 from test_ext_orders import make_client
 from kis_api import InvalidOrderError
+from config import AppConfig, ConfigError
 
 
 @pytest.mark.parametrize('side', ['BUY','SELL'])
@@ -25,3 +26,15 @@ def test_invalid_domestic_limit_price_never_reaches_transport(tmp_path, mode, pr
     with pytest.raises(InvalidOrderError):
         client.place_order('005930','BUY',1,price=price,order_type='LIMIT')
     client._request.assert_not_called()
+
+
+def test_unapproved_candidate_blocks_live_before_credentials_or_database(tmp_path, monkeypatch):
+    import main
+    (tmp_path/'CANDIDATE-NOT-APPROVED.txt').write_text('not approved')
+    monkeypatch.setattr(main,'__file__',str(tmp_path/'main.py'))
+    monkeypatch.setattr(main,'load_config',lambda *_:AppConfig(mode='real',raw={}))
+    secrets=MagicMock()
+    monkeypatch.setattr(main,'load_secrets',secrets)
+    with pytest.raises(ConfigError,match='Unapproved runtime candidate'):
+        main.build_bot(skip_confirm=True)
+    secrets.assert_not_called()

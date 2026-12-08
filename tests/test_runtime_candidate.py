@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import zipfile
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -30,6 +31,24 @@ def test_candidate_excludes_tests_state_secrets_and_experimental_commands(tmp_pa
     assert b'--test-order' not in result.stdout
     blocked=subprocess.run([sys.executable,'main.py','--test-order','005930'],cwd=tmp_path/'isolated',capture_output=True,timeout=30)
     assert blocked.returncode==2
+    # The packaged candidate blocks real mode even when confirmation is bypassed
+    # by a caller. No credentials, logging or DB creation can happen first.
+    script = '''from pathlib import Path
+import main
+from config import AppConfig, ConfigError
+main.load_config=lambda *_:AppConfig(mode='real',raw={})
+def forbidden():
+    raise AssertionError('Credentials must not be loaded')
+main.load_secrets=forbidden
+try:
+    main.build_bot(skip_confirm=True)
+except ConfigError as exc:
+    assert 'Unapproved runtime candidate' in str(exc)
+else:
+    raise AssertionError('Unapproved candidate allowed real mode')
+'''
+    check=subprocess.run([sys.executable,'-c',script],cwd=tmp_path/'isolated',capture_output=True,timeout=30)
+    assert check.returncode==0,check.stderr
 
 
 def test_concurrent_duplicate_order_intents_have_single_winner():

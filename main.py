@@ -1249,6 +1249,8 @@ class TradingBot:
 
 def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> TradingBot | None:
     cfg = load_config(config_path)
+    if cfg.is_real and (Path(__file__).resolve().parent / 'CANDIDATE-NOT-APPROVED.txt').exists():
+        raise ConfigError('Unapproved runtime candidate: live execution is disabled pending acceptance review.')
     if not skip_confirm and not confirm_real_mode(cfg):
         return None
     setup_logging(cfg.path("log_dir"))
