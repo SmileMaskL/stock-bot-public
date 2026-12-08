@@ -200,7 +200,7 @@ def test_tr_id_virtual_exact() -> None:
     assert get_tr_id("balance", "virtual") == "VTTC8434R"
     assert get_tr_id("cancel", "virtual") == "VTTC0803U"
     assert get_tr_id("orderable", "virtual") == "VTTC8908R"
-    assert get_tr_id("daily_ccld", "virtual") == "VTTC8001R"
+    assert get_tr_id("daily_ccld", "virtual") == "VTTC0081R"
 
 
 def test_tr_id_real_exact() -> None:
@@ -211,6 +211,11 @@ def test_tr_id_real_exact() -> None:
 
 def test_all_virtual_trading_tr_ids_start_with_V() -> None:
     for name, m in kis_api.TR_IDS.items():
+        if name == 'daily_ccld':
+            # The verified official demo query migrated independently of the
+            # unchanged real query; IDs must not be inferred by V-prefixing.
+            assert m == {'real':'TTTC8001R','virtual':'VTTC0081R'}
+            continue
         if m["real"].startswith("TTTC"):
             assert m["virtual"] == "V" + m["real"][1:], name
         assert not m["real"].startswith("V"), name

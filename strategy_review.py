@@ -4,7 +4,8 @@ Historical filters hold recorded quantities/exits fixed: NOT a portfolio backtes
 No order API is imported or called here.
 """
 import re
-from trade_insights import LEARNED_KINDS, entry_kind_of
+from collections import Counter
+from trade_insights import entry_kind_of, episode_entry_kind
 
 COHORT_START = '20261208'
 
@@ -15,7 +16,7 @@ def entry_provenance(reason):
     return (match.group(1) if match else 'unknown', ' / 뉴스선정 ' in reason)
 
 
-def episodes(rows, cost_pct=0.23):
+def episodes(rows, cost_pct=0.23, *, exclusions=None):
     active, closed = {}, []
     for row in rows:
         code = row['code']; qty = int(row['qty']); price = float(row['price'])
@@ -25,7 +26,10 @@ def episodes(rows, cost_pct=0.23):
             cur = active.setdefault(code, dict(code=code, open_date=row['trade_date'],
                 entry_kind=entry_kind_of(row.get('reason')), entry_reason=row.get('reason') or '',
                 qty=0, bought_qty=0, entry_notional=0., sale_notional=0., gross_pnl=0.,
-                exit_reasons=[], known=True, entry_provenance=[]))
+                exit_reasons=[], known=True, entry_provenance=[], entry_kinds=[], experimental_exit=False))
+            kind = entry_kind_of(row.get('reason'))
+            if kind not in cur['entry_kinds']:
+                cur['entry_kinds'].append(kind)
             provenance = entry_provenance(row.get('reason'))
             if provenance not in cur['entry_provenance']:
                 cur['entry_provenance'].append(provenance)
@@ -34,16 +38,24 @@ def episodes(rows, cost_pct=0.23):
             cur = active[code]
             cur['qty'] -= qty; cur['sale_notional'] += qty*price
             cur['exit_reasons'].append(row.get('reason') or 'UNKNOWN')
+            if entry_kind_of(row.get('reason')) == 'TEST_ORDER':
+                cur['experimental_exit'] = True
             if row.get('pnl') is None:
                 cur['known'] = False
             else:
                 cur['gross_pnl'] += float(row['pnl'])
             if cur['qty'] <= 0:
-                if cur['qty'] == 0 and cur['known'] and cur['entry_kind'] in LEARNED_KINDS:
+                kind = episode_entry_kind(cur['entry_kinds'])
+                rejected = ('unmatched_quantity' if cur['qty'] != 0 else
+                            'unverified_or_experimental_entry' if kind is None else
+                            'experimental_exit' if cur['experimental_exit'] else
+                            'unknown_pnl' if not cur['known'] else None)
+                if rejected is None:
+                    cur['entry_kind'] = kind
                     cur['close_date'] = row['trade_date']
                     origins = cur['entry_provenance']
                     cur['source_commit'] = origins[0][0] if len(origins)==1 else 'mixed'
-                    cur['news_cohort'] = ('news_marked' if origins[0][1] else 'without_news_marker') if len(origins)==1 else 'mixed_entry_provenance'
+                    cur['news_cohort'] = ('news_marked' if origins[0][1] else 'without_news_marker') if len(origins)==1 and kind!='MIXED_STRATEGY' else 'mixed_entry_provenance'
                     cur['avg_entry_price'] = cur['entry_notional']/cur['bought_qty']
                     cur['estimated_cost'] = cur['sale_notional']*cost_pct/100
                     cur['estimated_net_pnl'] = cur['gross_pnl']-cur['estimated_cost']
@@ -51,6 +63,8 @@ def episodes(rows, cost_pct=0.23):
                     target = float(match[1].replace(',','')) if match else None
                     cur['breakout_extension_pct'] = (cur['avg_entry_price']/target-1)*100 if target and cur['entry_kind']=='ENTRY' else None
                     closed.append(cur)
+                elif exclusions is not None:
+                    exclusions.append(rejected)
                 del active[code]
     return closed
 
@@ -99,7 +113,8 @@ def performance_evidence(trades):
 
 
 def review(rows, cost_pct=0.23):
-    trades = episodes(rows,cost_pct)
+    exclusions = []
+    trades = episodes(rows,cost_pct,exclusions=exclusions)
     before = [t for t in trades if t['open_date'] < COHORT_START]
     after = [t for t in trades if t['open_date'] >= COHORT_START]
     technical = [t for t in before if t['entry_kind']=='ENTRY']
@@ -111,6 +126,8 @@ def review(rows, cost_pct=0.23):
                 'all_baseline':summarize(before), 'exclude_ai_momentum':summarize(technical),
                 'exclude_ai_and_over_1pct_chase':summarize(guarded)},
             'completed_episodes':trades,
+            'excluded_closed_episodes':len(exclusions),
+            'exclusion_reasons':dict(Counter(exclusions)),
             'performance_evidence':performance_evidence(after),
             'news_strategy_validation':{
                 'news_marked':summarize([t for t in after if t['news_cohort']=='news_marked']),
@@ -119,6 +136,10 @@ def review(rows, cost_pct=0.23):
                 'by_source_commit':{commit:summarize([t for t in after if t['source_commit']==commit])
                                     for commit in sorted({t['source_commit'] for t in after})},
                 'status':'controlled_comparison_incomplete', 'profitability_verified':False,
+                'estimated_cost_pct_of_sale_value':cost_pct,
+                'cost_basis':'assumed_round_trip_cost_applied_to_sale_value_not_broker_settlement',
+                'excluded_closed_episodes':len(exclusions),
+                'exclusion_reasons':dict(Counter(exclusions)),
                 'blocking_evidence':['Order-level settled costs not verified',
                                      'No concurrent comparable baseline or out-of-sample market-regime coverage',
                                      'Missing full intraday price paths for rejected candidates'],

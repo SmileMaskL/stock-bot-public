@@ -60,6 +60,14 @@ def entry_kind_of(reason: str | None) -> str:
     return head if head in LEARNED_KINDS else (head or "UNKNOWN")
 
 
+def episode_entry_kind(kinds: list[str] | set[str]) -> str | None:
+    """Do not attribute scale-ins to only the first buy or learn from tests."""
+    unique = set(kinds)
+    if not unique or not unique.issubset(LEARNED_KINDS):
+        return None
+    return next(iter(unique)) if len(unique) == 1 else 'MIXED_STRATEGY'
+
+
 def build_round_trips(executions: list[dict[str, Any]], cost_pct: float = 0.0) -> list[RoundTrip]:
     """체결 기록(시간순) → 종목별 왕복 매매(진입~전량 청산) 목록.
     cost_pct: 매도 금액 대비 수수료+세금 추정(%)을 손익에서 차감 (실제보다 낙관적으로 학습하지 않도록)."""
@@ -78,11 +86,15 @@ def build_round_trips(executions: list[dict[str, Any]], cost_pct: float = 0.0) -
         if side == "BUY":
             if cur is None:
                 cur = open_[code] = {"kind": entry_kind_of(e.get("reason")), "date": e.get("trade_date", ""),
-                                     "qty": 0, "pnl": 0.0, "known": True}
+                                     "qty": 0, "pnl": 0.0, "known": True, "entry_kinds": set(),
+                                     "experimental_exit": False}
+            cur["entry_kinds"].add(entry_kind_of(e.get("reason")))
             cur["qty"] += qty
         elif side == "SELL":
             if cur is None:
                 continue  # 봇이 매수하지 않은 보유분(외부 보유) 매도 → 학습 제외
+            if entry_kind_of(e.get("reason")) == 'TEST_ORDER':
+                cur['experimental_exit'] = True
             pnl = e.get("pnl")
             if pnl is None:
                 cur["known"] = False
@@ -93,8 +105,9 @@ def build_round_trips(executions: list[dict[str, Any]], cost_pct: float = 0.0) -
                     cur["known"] = False
             cur["qty"] -= qty
             if cur["qty"] <= 0:
-                if cur["known"] and cur["kind"] in LEARNED_KINDS:
-                    trips.append(RoundTrip(code, cur["kind"], cur["date"], e.get("trade_date", ""), cur["pnl"]))
+                kind = episode_entry_kind(cur['entry_kinds'])
+                if cur["qty"] == 0 and cur["known"] and kind is not None and not cur['experimental_exit']:
+                    trips.append(RoundTrip(code, kind, cur["date"], e.get("trade_date", ""), cur["pnl"]))
                 del open_[code]
     return trips
 

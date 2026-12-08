@@ -1,3 +1,5 @@
+import pytest
+
 from strategy_review import review
 
 
@@ -95,4 +97,62 @@ def test_identical_version_partial_fills_stay_one_version_cohort():
     r=review(rows)['news_strategy_validation']
     assert r['news_marked']['trades']==1
     assert r['by_source_commit']['c'*40]['trades']==1
+    assert not r['profitability_verified']
+
+
+@pytest.mark.parametrize('extra_kind', ['TEST_ORDER', 'EXTERNAL', 'UNKNOWN'])
+@pytest.mark.parametrize('extra_first', [False, True])
+def test_any_unverified_entry_excludes_whole_news_episode(extra_kind, extra_first):
+    rows = pair('20261208', pnl=3)
+    rows[0]['reason'] += ' / source_commit ' + 'd'*40 + ' / 뉴스선정 synthetic'
+    extra = dict(rows[0], reason=rows[0]['reason'].replace('ENTRY', extra_kind, 1))
+    rows.insert(0 if extra_first else 1, extra)
+    rows[-1]['qty'] = 2
+    r = review(rows)
+    assert r['completed_episodes'] == []
+    assert r['performance_evidence']['closed_trades'] == 0
+    assert r['excluded_closed_episodes'] == 1
+    assert r['exclusion_reasons'] == {'unverified_or_experimental_entry': 1}
+    assert r['news_strategy_validation']['news_marked']['trades'] == 0
+    assert r['news_strategy_validation']['by_source_commit'] == {}
+
+
+def test_genuine_mixed_strategy_retains_total_but_not_single_strategy_credit():
+    rows = pair('20261208', pnl=3)
+    rows[0]['reason'] += ' / source_commit ' + 'e'*40 + ' / 뉴스선정 synthetic'
+    rows.insert(1, dict(rows[0], reason=rows[0]['reason'].replace('ENTRY', 'AI_MOMENTUM', 1)))
+    rows[-1]['qty'] = 2
+    r = review(rows)
+    assert r['observed_after_20261208']['trades'] == 1
+    assert r['observed_after_20261208']['gross_pnl'] == 3
+    assert r['completed_episodes'][0]['entry_kind'] == 'MIXED_STRATEGY'
+    assert r['news_strategy_validation']['news_marked']['trades'] == 0
+    assert r['news_strategy_validation']['mixed_entry_provenance']['trades'] == 1
+    assert r['exclusion_reasons'] == {}
+
+
+def test_partial_experimental_exit_excludes_episode_but_not_next_clean_cycle():
+    rows = pair('20261208', pnl=3)
+    rows[0]['qty'] = 2
+    rows.append(dict(rows[-1], reason='TEST_ORDER synthetic exit'))
+    r = review(rows + pair('20261209', pnl=-2))
+    assert r['excluded_closed_episodes'] == 1
+    assert r['exclusion_reasons'] == {'experimental_exit': 1}
+    assert r['observed_after_20261208']['trades'] == 1
+    assert r['completed_episodes'][0]['open_date'] == '20261209'
+    assert r['observed_after_20261208']['gross_pnl'] == -2
+
+
+def test_oversell_is_not_complete_matched_evidence():
+    rows = pair('20261208', pnl=3)
+    rows[-1]['qty'] = 2
+    r = review(rows)
+    assert r['completed_episodes'] == []
+    assert r['exclusion_reasons'] == {'unmatched_quantity': 1}
+
+
+def test_news_profitability_keeps_cost_assumption_explicit():
+    r = review(pair('20261208', pnl=3), cost_pct=0.42)['news_strategy_validation']
+    assert r['estimated_cost_pct_of_sale_value'] == 0.42
+    assert r['cost_basis'] == 'assumed_round_trip_cost_applied_to_sale_value_not_broker_settlement'
     assert not r['profitability_verified']

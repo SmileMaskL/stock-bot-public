@@ -108,7 +108,9 @@ def private_audit(data, output):
             report['strategy_comparison']['source_commit'] = os.getenv('GITHUB_SHA', 'unknown')
             (reports/f"strategy-review-{datetime.now(KST):%Y%m%d}.json").write_text(
                 json.dumps(report['strategy_comparison'], ensure_ascii=False, indent=2), encoding='utf-8')
-        return True
+        # Preserve the useful report, but surface a broken cost attachment via
+        # the existing private-audit health alert instead of silently passing.
+        return progress.get('order_cost_reconciliation',{}).get('evidence_input_status')!='invalid'
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         return False
 

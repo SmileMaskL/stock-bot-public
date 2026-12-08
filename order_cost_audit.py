@@ -1,6 +1,88 @@
 """Read-only structural reconciliation of broker cost evidence, never allocation."""
 from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal,InvalidOperation
+import json
+from pathlib import Path
+import re
+
+
+MAX_EVIDENCE_BYTES=5_000_000
+
+
+@dataclass(frozen=True)
+class EvidenceInputError:
+    code: str
+
+
+def _unique_object(pairs):
+    result={}
+    for key,value in pairs:
+        if key in result:
+            raise ValueError('Duplicate JSON field')
+        result[key]=value
+    return result
+
+
+def _invalid_constant(_value):
+    raise ValueError('Nonfinite JSON number')
+
+
+def load_evidence(path):
+    """Read optional private evidence without hiding an invalid file as absence.
+
+    Financial decimals stay exact, duplicate JSON fields are rejected, and no
+    raw file content/path is returned in an error. The caller can still report
+    portfolio observations when a cost attachment is unreadable or malformed.
+    """
+    try:
+        with Path(path).open('rb') as stream:
+            raw=stream.read(MAX_EVIDENCE_BYTES+1)
+        return parse_evidence(raw)
+    except OSError:
+        return EvidenceInputError('cost_evidence_file_unreadable')
+
+
+def parse_evidence(raw):
+    """Shared bounded parser for private files and encrypted archive members."""
+    try:
+        if len(raw)>MAX_EVIDENCE_BYTES:
+            return EvidenceInputError('cost_evidence_file_too_large')
+        parsed=json.loads(raw.decode('utf-8-sig'),parse_float=str,
+                          parse_constant=_invalid_constant,object_pairs_hook=_unique_object)
+        return parsed if parsed is not None else EvidenceInputError('invalid_cost_evidence_document')
+    except (ValueError,UnicodeError,RecursionError):
+        return EvidenceInputError('cost_evidence_file_invalid_json')
+
+
+def _evidence_records(evidence):
+    if evidence is None:
+        return [],None,[],'absent'
+    if isinstance(evidence,EvidenceInputError):
+        return [],None,[evidence.code],'invalid'
+    if (not isinstance(evidence,dict) or not isinstance(evidence.get('orders'),list)
+        or ('schema' in evidence and (type(evidence['schema']) is not int or evidence['schema']!=1))
+        or evidence.get('currency','KRW')!='KRW'):
+        return [],None,['invalid_cost_evidence_document'],'invalid'
+    for row in evidence['orders']:
+        if not isinstance(row,dict):
+            return [],None,['invalid_cost_evidence_record'],'invalid'
+        day=row.get('trade_date')
+        try:
+            if not isinstance(day,str) or re.fullmatch('[0-9]{8}',day) is None:
+                raise ValueError('Invalid trade date')
+            datetime.strptime(day,'%Y%m%d')
+            if (any(not isinstance(row.get(k),str) or not row[k] or row[k].strip()!=row[k]
+                    for k in ('odno','code')) or row.get('side') not in ('BUY','SELL')
+                or row.get('currency','KRW')!='KRW'):
+                raise ValueError('Invalid order identity or currency')
+            qty=amount(row.get('filled_qty'))
+            if qty<=0 or qty!=qty.to_integral_value() or amount(row.get('filled_amount'))<=0:
+                raise ValueError('Invalid fill quantity or amount')
+        except (ValueError,TypeError):
+            return [],None,['invalid_cost_evidence_record'],'invalid'
+    return evidence['orders'],evidence.get('account_scope'),[],'loaded'
 
 
 def amount(value):
@@ -22,12 +104,11 @@ def reconcile(executions, evidence=None, *, account_scope=None, daily_observatio
         qty=amount(row['qty']); price=amount(row['price'])
         g=groups.setdefault(key,{'qty':Decimal(0),'amount':Decimal(0)})
         g['qty']+=qty; g['amount']+=qty*price
-    evidence=evidence or {}
-    records=evidence.get('orders',[])
-    scope_ok=bool(account_scope and evidence.get('account_scope')==account_scope)
+    records,evidence_scope,input_issues,input_status=_evidence_records(evidence)
+    scope_ok=bool(account_scope and evidence_scope==account_scope)
     keys=[(r.get('trade_date'),str(r.get('odno','')),r.get('code'),r.get('side')) for r in records]
     duplicate=any(n>1 for n in Counter(keys).values())
-    matched=set(); issues=[]; total=Decimal(0); cost_by_day={}
+    matched=set(); issues=list(input_issues); total=Decimal(0); cost_by_day={}
     if records and not scope_ok: issues.append('account_scope_missing_or_mismatch')
     if duplicate: issues.append('duplicate_cost_records')
     if scope_ok and not duplicate:
@@ -47,6 +128,7 @@ def reconcile(executions, evidence=None, *, account_scope=None, daily_observatio
             'unidentified_execution_rows':unidentified,'orders_with_fills':len(groups),'orders_with_matched_costs':len(matched),
             'orders_missing_costs':len(groups)-len(matched),
             'matched_imported_cost_total_krw':format(total,'f') if matched else None,
+            'evidence_input_status':input_status,
             'issues':sorted(set(issues)), 'source_authenticity_verified':False,
             'daily_cross_check':daily_cross_check(groups, matched, cost_by_day, daily_observations or [], unidentified),
             'live_readiness_passed':False,

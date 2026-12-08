@@ -37,7 +37,9 @@ TR_IDS: dict[str, dict[str, str]] = {
     "cancel":         {"real": "TTTC0803U", "virtual": "VTTC0803U"},   # 정정/취소
     "balance":        {"real": "TTTC8434R", "virtual": "VTTC8434R"},   # 잔고 조회
     "orderable":      {"real": "TTTC8908R", "virtual": "VTTC8908R"},   # 매수 가능 조회
-    "daily_ccld":     {"real": "TTTC8001R", "virtual": "VTTC8001R"},   # 일별 주문체결 조회(3개월 이내)
+    # Official demo/inner route: examples_llm/domestic_stock/inquire_daily_ccld.
+    # Verified with read-only paper order reconciliation; real route not changed.
+    "daily_ccld":     {"real": "TTTC8001R", "virtual": "VTTC0081R"},   # 일별 주문체결 조회(3개월 이내)
     "price":          {"real": "FHKST01010100", "virtual": "FHKST01010100"},  # 현재가 (시세는 공통)
     "daily_chart":    {"real": "FHKST03010100", "virtual": "FHKST03010100"},  # 기간별 일봉
     "investor":       {"real": "FHKST01010900", "virtual": "FHKST01010900"},  # 투자자별 매매동향(일별)
@@ -699,6 +701,8 @@ class KISClient:
             params = {**self._account(), "INQR_STRT_DT": day, "INQR_END_DT": day, "SLL_BUY_DVSN_CD": "00",
                       "INQR_DVSN": "00", "PDNO": "", "CCLD_DVSN": "00", "ORD_GNO_BRNO": "", "ODNO": "",
                       "INQR_DVSN_3": "00", "INQR_DVSN_1": "", "CTX_AREA_FK100": fk, "CTX_AREA_NK100": nk}
+            if self.mode == 'virtual':
+                params['EXCG_ID_DVSN_CD'] = 'KRX'
             data, headers = self.request("GET", PATHS["daily_ccld"], self.tr("daily_ccld"), params=params, tr_cont=tr_cont)
             rows = data.get("output1")
             # 불완전한 조회 결과를 '주문 없음'으로 해석하면 응답유실 주문을 미접수로 오판 → 중복 주문 위험
@@ -730,7 +734,7 @@ class KISClient:
 
     def get_order_totals(self, trade_date: str, code: str, side: str) -> dict[str, float]:
         """일별 주문체결조회의 '합계(output2)'를 종목·매수/매도 구분으로 조회.
-        모의투자 서버는 주문별 상세(output1)를 비워서 주는 경우가 있어(2026-11-25 실측) 체결 확인의 대체 수단으로 사용."""
+        합계는 주문번호별 대사나 확정 수수료·세금 증거로 대체하지 않는다."""
         _validate_code(code)
         side = side.upper()
         if side not in ("BUY", "SELL"):
@@ -739,6 +743,8 @@ class KISClient:
                   "SLL_BUY_DVSN_CD": "02" if side == "BUY" else "01", "INQR_DVSN": "00", "PDNO": code,
                   "CCLD_DVSN": "00", "ORD_GNO_BRNO": "", "ODNO": "", "INQR_DVSN_3": "00", "INQR_DVSN_1": "",
                   "CTX_AREA_FK100": "", "CTX_AREA_NK100": ""}
+        if self.mode == 'virtual':
+            params['EXCG_ID_DVSN_CD'] = 'KRX'
         data, _ = self.request("GET", PATHS["daily_ccld"], self.tr("daily_ccld"), params=params)
         out2 = data.get("output2")
         if isinstance(out2, list):

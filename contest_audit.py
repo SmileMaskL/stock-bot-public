@@ -8,7 +8,7 @@ from pathlib import Path
 from trade_insights import build_round_trips
 from readiness import readiness
 from strategy_review import review
-from order_cost_audit import reconcile
+from order_cost_audit import reconcile,load_evidence
 
 
 def audit(db_path, end_date='2026-12-20', cost_pct=0.23, cost_evidence=None):
@@ -65,7 +65,7 @@ if __name__ == '__main__':
     ap.add_argument('--output')
     ap.add_argument('--cost-evidence', help='Private normalized JSON; matching does not authenticate source')
     args = ap.parse_args()
-    evidence=json.loads(Path(args.cost_evidence).read_text(encoding='utf-8')) if args.cost_evidence else None
+    evidence=load_evidence(args.cost_evidence) if args.cost_evidence else None
     result = json.dumps(audit(args.db, args.end_date, args.cost_pct, evidence), ensure_ascii=False, indent=2)
     if args.output:
         Path(args.output).write_text(result, encoding='utf-8')
