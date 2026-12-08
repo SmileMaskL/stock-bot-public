@@ -80,3 +80,19 @@ def test_normal_post_market_idle_does_not_raise_false_heartbeat_alert():
     assert assess(ACTIVE,end,end,beat,'in_progress') == []
     assert assess(ACTIVE,end,end-timedelta(minutes=13),beat,'in_progress') == ['private_checkpoint_stale']
     assert assess(ACTIVE,end,end,beat,'in_progress',heartbeat_close=time(16)) == ['trading_heartbeat_stale']
+
+
+def test_clean_runner_exit_does_not_hide_unsettled_or_uncertain_orders():
+    now=NOW.replace(hour=15,minute=55)
+    closed={'owner':'github','dirty':False,'completed':['2026-12-07:pm'],
+            'last_audit_date':'2026-12-07','last_audit_ok':True}
+    assert assess(closed,now,now,None,None,unsettled_orders=1)==['unsettled_orders_after_session']
+    assert assess(closed,now,now,None,None,uncertain_orders=1,unsettled_orders=1)==['uncertain_orders_require_review']
+    assert assess(closed,now,now,None,None)==[]
+
+
+def test_normal_active_partial_fill_and_midday_handoff_are_not_closed_session_incidents():
+    assert assess(ACTIVE,NOW,NOW,NOW,'in_progress',unsettled_orders=1)==[]
+    handoff={'owner':'github','dirty':False,'completed':['2026-12-07:am']}
+    now=NOW.replace(hour=12,minute=5)
+    assert assess(handoff,now,now,None,None,unsettled_orders=1)==[]

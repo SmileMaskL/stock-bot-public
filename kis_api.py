@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -172,6 +173,16 @@ def _req_num(d: dict[str, Any], key: str, kind: type = float) -> Any:
     """필수 숫자 필드. 없거나 숫자가 아니면 KISAPIError (0 으로 조용히 대체하지 않음)."""
     v = d.get(key) if isinstance(d, dict) else None
     s = str(v).replace(",", "").strip() if v is not None else ""
+    if kind is int:
+        # Required share counts must not be truncated or rounded via float.
+        # Fractional, nonfinite and missing quantities cannot close an order.
+        try:
+            exact = Decimal(s)
+            if not exact.is_finite() or exact != exact.to_integral_value():
+                raise ValueError('Invalid integer quantity')
+            return int(exact)
+        except (InvalidOperation, ValueError, OverflowError):
+            raise KISAPIError("BAD_RESPONSE", "필수 정수 수량 필드가 올바르지 않습니다.") from None
     try:
         num = float(s)
     except ValueError:
@@ -709,11 +720,13 @@ class KISClient:
             if rows is None or not isinstance(rows, list):
                 raise KISAPIError("BAD_CCLD", "체결조회 응답에 주문 목록(output1)이 없습니다.")
             for r in rows:
+                if not isinstance(r,dict):
+                    raise KISAPIError('BAD_CCLD', '주문 상세 행 형식이 올바르지 않습니다.')
                 odno = str(r.get("odno", "")).strip()
                 side_cd = str(r.get("sll_buy_dvsn_cd", "")).strip()
                 if not odno or side_cd not in ("01", "02"):
                     raise KISAPIError("BAD_CCLD", f"체결조회 응답 필드 누락: odno={odno!r}, sll_buy_dvsn_cd={side_cd!r}")
-                orders.append({
+                parsed = {
                     "odno": odno, "org_no": str(r.get("ord_gno_brno", "")).strip(),
                     "code": str(r.get("pdno", "")).strip(),
                     "side": "SELL" if side_cd == "01" else "BUY",
@@ -723,7 +736,11 @@ class KISClient:
                     "rejected_qty": _to_int(r.get("rjct_qty")),
                     "order_date": str(r.get("ord_dt", day)).strip() or day,
                     "order_time": str(r.get("ord_tmd", "")).strip(),   # HHMMSS
-                })
+                }
+                if (min(parsed['ord_qty'],parsed['filled_qty'],parsed['remaining_qty'])<0
+                        or parsed['filled_qty']+parsed['remaining_qty']>parsed['ord_qty']):
+                    raise KISAPIError('BAD_CCLD', '주문·체결·잔여 수량의 관계가 올바르지 않습니다.')
+                orders.append(parsed)
             if str(headers.get("tr_cont", "")).upper() in ("F", "M"):
                 fk, nk, tr_cont = data.get("ctx_area_fk100", ""), data.get("ctx_area_nk100", ""), "N"
                 continue

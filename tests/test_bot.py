@@ -1178,7 +1178,7 @@ def test_ccld_incomplete_response_raises(tmp_path: Path) -> None:
 
 
 def test_unknown_order_not_rejected_just_because_missing(tmp_path: Path) -> None:
-    """[codex3#1] 조회에 안 보인다는 이유만으로 REJECTED 확정 금지 → 당일 UNCERTAIN + 잠금 유지."""
+    """조회 부재나 날짜 변경만으로 미접수/만료 확정 금지 → UNCERTAIN 유지."""
     client = FakeClient(uptrend_bars())
     bot, rec, _ = make_bot(tmp_path, client, watchlist=())
     oid = rec.record_order(code="005930", side="BUY", qty=5, price=1, order_type="MARKET", reason="r",
@@ -1188,7 +1188,7 @@ def test_unknown_order_not_rejected_just_because_missing(tmp_path: Path) -> None
     assert bot._match_unknown_order(dict(order), [], set(), later, past_day=False) is False
     assert rec._query("SELECT status FROM orders WHERE id=?", (oid,))[0]["status"] == "UNCERTAIN"
     assert bot._match_unknown_order(dict(order), [], set(), later, past_day=True) is False
-    assert rec._query("SELECT status FROM orders WHERE id=?", (oid,))[0]["status"] == "EXPIRED"
+    assert rec._query("SELECT status FROM orders WHERE id=?", (oid,))[0]["status"] == "UNCERTAIN"
 
 
 def test_kill_switch_sells_remainder_despite_pending_sell(tmp_path: Path) -> None:
@@ -3592,8 +3592,8 @@ def test_r9_past_day_order_not_expired_when_lookup_fails(tmp_path: Path) -> None
     assert bot.risk.lock.is_locked("015760")               # 확인 전까지 해당 종목 잠금
 
 
-def test_r9_past_day_order_expired_when_detail_confirms_absent(tmp_path: Path) -> None:
-    """정상 응답한 상세 목록에 주문번호가 없으면 기존대로 만료."""
+def test_r9_past_day_missing_detail_is_not_proof_of_expiry(tmp_path: Path) -> None:
+    """다른 주문의 상세가 정상이어도 미확인 주문의 체결 부재를 증명하지 않는다."""
     client = FakeClient(uptrend_bars())
     client.orders = [{"odno": "999", "org_no": "1", "code": "000660", "side": "BUY", "ord_qty": 1, "filled_qty": 0,
                       "avg_price": 0, "remaining_qty": 1, "cancelled": False, "order_time": ""}]
@@ -3601,7 +3601,8 @@ def test_r9_past_day_order_expired_when_detail_confirms_absent(tmp_path: Path) -
     oid = rec.record_order(code="015760", side="BUY", qty=2, price=100, order_type="MARKET", reason="r",
                            status="SUBMITTED", odno="5", org_no="1", trade_date="20250530")
     bot.run_once(clock())
-    assert rec._query("SELECT status FROM orders WHERE id=?", (oid,))[0]["status"] == "EXPIRED"
+    assert rec._query("SELECT status FROM orders WHERE id=?", (oid,))[0]["status"] == "SUBMITTED"
+    assert bot.risk.lock.is_locked("015760")
 
 
 def test_r9_timeout_cancel_even_without_fill_detail(tmp_path: Path) -> None:

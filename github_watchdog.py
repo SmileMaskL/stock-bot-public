@@ -48,7 +48,7 @@ def api(path):
         return json.load(response)
 
 def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=0, uncertain_orders=0,
-           heartbeat_close=time(15,20)):
+           heartbeat_close=time(15,20), unsettled_orders=0):
     """Pure monitoring rules. No lease release, order, restart or account change."""
     if meta.get('owner')!='github': return ['host_ownership_review']
     if meta.get('fill_alert_queue_ok') is False: return ['private_fill_alert_queue_failed']
@@ -67,6 +67,10 @@ def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=
         if recent_errors: issues.append('private_runtime_errors_detected')
         if uncertain_orders: issues.append('uncertain_orders_require_review')
         return issues
+    if uncertain_orders:
+        return ['uncertain_orders_require_review']
+    if unsettled_orders and f'{today}:pm' in done:
+        return ['unsettled_orders_after_session']
     if meta.get('last_audit_date')==today and meta.get('last_audit_ok') is False:
         return ['private_daily_audit_failed']
     clock=now.time().replace(tzinfo=None)
@@ -120,7 +124,8 @@ def inspect_private(now, heartbeat_close=time(15,20)):
             if dt.tzinfo is None: dt=dt.replace(tzinfo=KST)
             if now-timedelta(minutes=20)<=dt<=now: errors+=1
         uncertain=db.execute("SELECT count(*) FROM orders WHERE status='UNCERTAIN'").fetchone()[0]
-    return assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain,heartbeat_close)
+        unsettled=db.execute("SELECT count(*) FROM orders WHERE status IN ('PENDING_SUBMIT','UNCERTAIN','SUBMITTED','PARTIAL')").fetchone()[0]
+    return assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain,heartbeat_close,unsettled)
 
 def main():
     try:

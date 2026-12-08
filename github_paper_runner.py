@@ -235,6 +235,14 @@ def execute(segment):
                 (data/'logs').mkdir(exist_ok=True)
                 import shutil
                 shutil.copy2(data/'private-console.log', data/'logs'/f'console-{segment}.log')
+                # Keep an explicit provenance reference after releasing the
+                # active marker. A report must verify this run/attempt via
+                # GitHub, never guess it from the most recent successful run.
+                state.meta['last_completed_session']={
+                    'run_id':run_id,'source_commit':os.getenv('GITHUB_SHA','unknown'),
+                    'segment':segment,'trade_date':now.strftime('%Y-%m-%d'),
+                    'finished_at':datetime.now(KST).isoformat(),
+                }
                 state.meta.update(dirty=False, active_run=None, active_segment=None)
                 state.meta.setdefault('completed', []).append(f'{now:%Y-%m-%d}:{segment}')
                 state.meta['completed'] = state.meta['completed'][-40:]

@@ -19,7 +19,7 @@ from pathlib import Path
 from datetime import datetime, time, timedelta
 from typing import Any, Callable
 
-from config import AppConfig, ConfigError, confirm_real_mode, load_config, load_secrets, now_kst, parse_hhmm
+from config import AppConfig, ConfigError, KST, confirm_real_mode, load_config, load_secrets, now_kst, parse_hhmm
 from kis_api import InvalidOrderError, KISAPIError, KISClient, OrderUncertainError, build_client, krx_tick
 from logger import AccountMismatchError, TradeRecorder, disable_console_quick_edit, get_logger, setup_logging
 from notifier import Notifier
@@ -110,6 +110,8 @@ class TradingBot:
         self.account_fp: str | None = None
         self._kill_notified: set[str] = set()
         self._ambiguous_notified: set[int] = set()
+        self._reconciliation_notified: set[tuple[int, str]] = set()
+        self._identity_blocked_orders: set[int] = set()
         self._cancel_requested: set[str] = set()
         self._last_error: dict[str, float] = {}
         bt = config.backtest
@@ -329,7 +331,7 @@ class TradingBot:
         if not self.params.allow_overnight and now.time() >= self.params.force_exit_time:
             # 장마감 청산 시각: 보유 여부와 무관하게 '모든' 미체결 매수 취소 (이후 체결분은 다음 사이클에 청산)
             for o in self.db.open_orders():
-                if o["side"] == "BUY" and o["odno"] and self._cancel(o["org_no"], o["odno"]):
+                if o["side"] == "BUY" and o["odno"] and self._cancel_order(o):
                     self.log.warning("장마감 청산 시각 → 미체결 매수 취소 요청 %s %s", o["code"], o["odno"])
         entry_open = is_entry_time(now, self.params)
         # 신규 진입 탐색은 entry_scan_sec 간격 (청산 감시는 매 사이클) → 감시 종목이 많아도 손절이 늦어지지 않음
@@ -490,7 +492,14 @@ class TradingBot:
         still_open: list[str] = []
         for day in sorted(by_date):
             api_orders = self.client.get_today_orders(day)  # 전일 주문도 해당 주문일로 조회해 체결분 반영
-            by_odno = {o["odno"]: o for o in api_orders if o["odno"]}
+            by_odno = {}
+            for observed in api_orders:
+                if (not isinstance(observed, dict) or not isinstance(observed.get("odno"), str)
+                        or not observed["odno"] or observed["odno"] in by_odno):
+                    # Never let a repeated pagination row or conflicting order
+                    # identity silently overwrite the observation we reconcile.
+                    raise KISAPIError("BAD_CCLD", "체결조회 주문 식별정보 누락·중복 - 대사 보류")
+                by_odno[observed["odno"]] = observed
             used = self.db.used_odnos(day)
             past_day = day < today
             # 오늘 주문의 잔량 소멸 판단은 '봇 주문 중단(15:20)'이 아니라 거래소 마감(15:30) + 10분 이후
@@ -503,30 +512,33 @@ class TradingBot:
                         still_open.append(order["code"])
                     continue
                 api = by_odno.get(order["odno"])
-                unconfirmed = False   # 체결 여부를 확인하지 못함(합계 조회 실패·귀속 불가) ≠ '미체결 확인'
-                if api is None and not api_orders:
+                if (api is None and not api_orders and not past_day and not day_closed
+                        and order["id"] not in self._identity_blocked_orders):
                     # 모의투자 서버는 주문별 상세를 비워서 주는 경우가 있음 → 종목·매수/매도별 '체결 합계'로 계산
+                    # 전일의 빈 상세/합계만으로 미접수·미체결을 확정하거나 잠금을 해제하지 않는다.
+                    # 식별정보 불일치는 실제 상세 행으로만 해제한다. 합계의 복사된 identity는 증거가 아니다.
                     try:
                         api = self._synth_fill_from_totals(order, day)
                     except (KISAPIError, InvalidOrderError) as exc:
                         self._handle_error("order_totals", exc)
                         api = None
-                    unconfirmed = api is None
                 if api is None:
-                    if past_day and not unconfirmed:
-                        # 주문일 상세 조회가 정상 응답했는데 이 주문번호가 없음 → 만료
-                        self.db.update_order(order["id"], status="EXPIRED", message="주문일 체결조회에 없음 - 만료 처리")
-                        continue
                     # 오늘 주문 또는 체결 확인 실패 주문 → 확정하지 않고 계속 대사 (해당 종목 잠금 유지)
                     still_open.append(order["code"])
-                    if past_day:
-                        self._note_once(f"unconfirmed-{order['id']}",
-                                        f"전일 주문 {order['odno']}({order['code']}) 체결 여부 확인 불가 → 계속 재조회, "
-                                        "HTS/MTS 에서 확인하세요.")
+                    if past_day or day_closed:
+                        self._notify_order_review_once(order, "종료된 주문일의 상세 체결 여부 미확인")
                     elif not day_closed:
                         # 상세 체결 정보가 없어도 주문번호가 있으면 미체결 타임아웃 취소는 진행 (기록 확정과 분리)
                         self._maybe_timeout_cancel(order, {}, now, allow_cancel)
                     continue
+                if not self._fill_identity_matches(order, api):
+                    # Matching only ODNO can assign another instrument/side/date
+                    # to our ledger. Such a row must not trigger auto-cancel.
+                    self._notify_reconciliation_issue_once(order, "order_identity_mismatch",
+                        "체결조회 주문 식별정보가 원장과 다름 → 기록·취소 보류 후 재조회")
+                    still_open.append(order["code"])
+                    continue
+                self._identity_blocked_orders.discard(order["id"])
                 if not self._apply_fill(order, api):
                     still_open.append(order["code"])        # 불완전/모순 응답 → 확정하지 않고 다음 조회에서 재시도
                     # 체결 기록은 보류해도, 주문번호가 확인된 미체결 잔량은 타임아웃 시 취소 (기록과 취소를 분리)
@@ -558,7 +570,7 @@ class TradingBot:
                               allow_cancel: bool) -> None:
         if (allow_cancel and order["odno"] and order["odno"] not in self._cancel_requested
                 and self._order_age(order, now) > self.order_timeout):
-            if self._cancel(order["org_no"] or api.get("org_no") or "", order["odno"]):
+            if self._cancel_order(order, org_no=order["org_no"] or api.get("org_no") or ""):
                 self.log.warning("미체결 %ds 초과 → 주문 취소 요청 %s", self.order_timeout, order["odno"])
 
     def _synth_fill_from_totals(self, order: dict[str, Any], day: str) -> dict[str, Any] | None:
@@ -629,11 +641,35 @@ class TradingBot:
                     and self._ai_allows(trade_date, code, require_strong))
         return guard
 
+    def _auto_cancel_allowed(self, order: dict[str, Any]) -> bool:
+        now = self.clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=KST)
+        return (order.get("trade_date") == now.astimezone(KST).strftime("%Y%m%d")
+                and order["id"] not in self._identity_blocked_orders)
+
+    def _cancel_order(self, order: dict[str, Any], *, org_no: str | None = None) -> bool:
+        """All automatic cancellation paths retain the original order/date."""
+        if not self._auto_cancel_allowed(order):
+            return False
+        origin = (order.get("org_no") or "") if org_no is None else org_no
+        return self._cancel(origin, order["odno"])
+
     def _cancel(self, org_no: str, odno: str) -> bool:
         if odno in self._cancel_requested or not self._market_guard():
             return False
+        # Cover direct callers too; reused ODNOs across dates must not cancel
+        # an unresolved older order, nor bypass an identity mismatch barrier.
+        known = self.db._query("SELECT id FROM orders WHERE odno=?", (odno,))
+        candidates = [order for order in self.db.open_orders() if order["odno"] == odno]
+        if known and (len(candidates) != 1 or not self._auto_cancel_allowed(candidates[0])):
+            return False
+
+        def guard() -> bool:
+            return self._market_guard() and (not candidates or self._auto_cancel_allowed(candidates[0]))
+
         try:
-            self.client.cancel_order(org_no, odno, guard=self._market_guard)
+            self.client.cancel_order(org_no, odno, guard=guard)
         except KISAPIError as exc:
             if exc.msg_cd in NOTHING_TO_CANCEL_CODES or "취소할 수량이 없" in exc.message:
                 # 이미 전량 체결(또는 취소)된 주문 → 오류가 아님. 체결 대사에서 확정 처리된다.
@@ -651,6 +687,32 @@ class TradingBot:
     def _is_open(self, order_id: int) -> bool:
         return any(o["id"] == order_id for o in self.db.open_orders())
 
+    def _notify_order_review_once(self, order: dict[str, Any], detail: str) -> None:
+        if order["id"] in self._ambiguous_notified:
+            return
+        self._ambiguous_notified.add(order["id"])
+        self._notify_reconciliation_issue_once(order, "unresolved_order", detail +
+            " → 날짜가 지나도 체결 확인 전까지 미확정 상태·종목 잠금을 유지합니다. "
+            "자동 재주문하지 않으며 HTS/MTS 주문일 내역을 확인하세요.")
+
+    def _notify_reconciliation_issue_once(self, order: dict[str, Any], issue: str, detail: str) -> None:
+        if issue == "order_identity_mismatch":
+            self._identity_blocked_orders.add(order["id"])
+        key = (order["id"], issue)
+        if key in self._reconciliation_notified:
+            return
+        self._reconciliation_notified.add(key)
+        message = f"대사 검토 필요 ({issue}): {order['side']} {order['code']} {order['qty']}주. {detail}"
+        self.log.error(message)
+        try:
+            self.db.record_error("reconcile_integrity", message)
+        except Exception:  # Diagnostics must not release the order or change its fills.
+            self.log.exception("대사 오류 DB 기록 실패")
+        try:
+            self.notifier.error(message)
+        except Exception:
+            self.log.exception("대사 검토 알림 실패")
+
     def _match_unknown_order(self, order: dict[str, Any], api_orders: list[dict[str, Any]], used: set[str],
                              now: datetime, past_day: bool) -> bool:
         """주문번호를 모르는 주문(응답 유실/전송 중 종료)을 체결조회 결과와 매칭. 매칭되면 True."""
@@ -665,6 +727,7 @@ class TradingBot:
         cands = [o for o in api_orders
                  if min_time and o["odno"] and o["odno"] not in used and o["code"] == order["code"]
                  and o["side"] == order["side"] and o["ord_qty"] == order["qty"]
+                 and o.get("order_date", order["trade_date"]) == order["trade_date"]
                  and re.fullmatch(r"\d{6}", str(o.get("order_time") or ""))
                  and min_time <= o["order_time"] <= max_time]
         if len(cands) == 1:
@@ -677,20 +740,11 @@ class TradingBot:
             return True
         if len(cands) > 1:
             # 자동 확정하지 않고 잠금 유지 (중복 매수 방지). 사람이 확인하도록 알림.
-            if order["id"] not in self._ambiguous_notified:
-                self._ambiguous_notified.add(order["id"])
-                self.notifier.error(f"주문 매칭 모호: {order['side']} {order['code']} {order['qty']}주 후보 {len(cands)}건 "
-                                    "→ 해당 종목 잠금 유지. HTS/MTS 에서 확인하세요.")
-            if past_day:
-                self.db.update_order(order["id"], status="EXPIRED", message="매칭 모호 - 주문일 경과로 종료")
+            self._notify_order_review_once(order, f"주문 매칭 모호 (후보 {len(cands)}건)")
             return False
-        # 조회되지 않았다는 사실만으로 미접수를 확정하지 않음 (조회 지연 가능) → 당일은 잠금 유지, 주문일 경과 시 종료
-        if past_day:
-            self.db.update_order(order["id"], status="EXPIRED", message="주문일 체결조회에서 확인 불가 - 종료")
-        elif self._order_age(order, now) > self.order_timeout and order["id"] not in self._ambiguous_notified:
-            self._ambiguous_notified.add(order["id"])
-            self.notifier.error(f"응답 유실 주문 미확인: {order['side']} {order['code']} {order['qty']}주 "
-                                "→ 당일 해당 종목 잠금 유지. HTS/MTS 에서 확인하세요.")
+        # Absence is not evidence of rejection, including after date rollover.
+        if past_day or self._order_age(order, now) > self.order_timeout:
+            self._notify_order_review_once(order, "응답 유실 주문 미확인")
         return False
 
     @staticmethod
@@ -700,24 +754,54 @@ class TradingBot:
         except (ValueError, TypeError, KeyError):
             return 0.0
 
+    @staticmethod
+    def _fill_identity_matches(order: dict[str, Any], api: dict[str, Any]) -> bool:
+        return (api.get("odno") == order["odno"] and api.get("code") == order["code"]
+                and api.get("side") == order["side"]
+                and type(api.get("ord_qty")) is int and api["ord_qty"] == order["qty"]
+                and api.get("order_date", order["trade_date"]) == order["trade_date"])
+
     def _apply_fill(self, order: dict[str, Any], api: dict[str, Any]) -> bool:
         """새 체결분 기록. 응답이 불완전(체결수량>0 인데 평균가 없음)하면 기록하지 않고 False → 다음 조회에서 재시도."""
-        prev_qty, prev_avg = int(order["filled_qty"] or 0), float(order["avg_fill_price"] or 0)
-        new_total, new_avg = int(api["filled_qty"]), float(api["avg_price"])
+        if not self._fill_identity_matches(order, api):
+            self._notify_reconciliation_issue_once(order, "order_identity_mismatch",
+                "체결조회 주문 식별정보 불일치 → 체결 반영 보류")
+            return False
+        self._identity_blocked_orders.discard(order["id"])
+        prev_qty, new_total = order.get("filled_qty", 0), api.get("filled_qty")
+        if (any(type(qty) is not int or qty < 0 for qty in (order["qty"], prev_qty, new_total))
+                or order["qty"] <= 0):
+            self._notify_reconciliation_issue_once(order, "quantity_invalid",
+                "체결조회·원장 수량 형식 불일치 → 체결 반영 보류")
+            return False
+        prev_avg, new_avg = order.get("avg_fill_price", 0), api.get("avg_price")
+        if (any(isinstance(price, bool) or not isinstance(price, (int, float))
+                or not math.isfinite(price) or price < 0 for price in (prev_avg, new_avg))
+                or (prev_qty > 0 and prev_avg <= 0) or (new_total > 0 and new_avg <= 0)):
+            self._notify_reconciliation_issue_once(order, "average_price_invalid",
+                "체결조회·원장 평균가 미확인 → 체결 반영 보류")
+            return False
         if new_total < prev_qty or new_total > int(order["qty"]):
             # 누적 체결량이 줄었거나 주문량 초과 = 모순된 응답 → 상태·수량을 바꾸지 않고 다음 조회에서 재확인
-            self.log.warning("주문 %s 체결 응답 모순(기록 %d주 → 응답 %d주, 주문 %d주) → 반영 보류 후 재조회",
-                             order["odno"], prev_qty, new_total, int(order["qty"]))
+            self._notify_reconciliation_issue_once(order, "cumulative_quantity_invalid",
+                "누적 체결량 감소 또는 주문량 초과 → 반영 보류 후 재조회")
             return False
         delta = new_total - prev_qty
         if delta <= 0:
+            if prev_qty and not math.isclose(new_avg, prev_avg, rel_tol=1e-9, abs_tol=1e-6):
+                # A correction with no new shares requires explicit amount
+                # reconciliation; do not rewrite only the order aggregate.
+                self._notify_reconciliation_issue_once(order, "unchanged_quantity_average_changed",
+                    "동일 누적 체결량의 평균가 변경 → 체결 금액 대사 필요")
+                return False
             return True
-        if not math.isfinite(new_avg) or new_avg <= 0:
-            self.log.warning("주문 %s 체결 %d주의 평균가가 응답에 없음 → 기록 보류 후 재조회", order["odno"], delta)
-            return False
         price = (new_avg * new_total - prev_avg * prev_qty) / delta
         if not math.isfinite(price) or price <= 0:
-            price = new_avg
+            # Falling back to the cumulative average invents execution value
+            # and makes the ledger disagree with the broker's order amount.
+            self._notify_reconciliation_issue_once(order, "incremental_amount_invalid",
+                "누적 체결 금액으로 새 체결 단가를 확인할 수 없음 → 반영 보류")
+            return False
         code, trade_date = order["code"], order["trade_date"]
         # 체결 기록 + 주문 누적체결 + 포지션 변경을 하나의 트랜잭션으로 (중간 장애 시 중복 기록 방지)
         with self.db.transaction():
@@ -921,7 +1005,7 @@ class TradingBot:
         if h["qty"] > 0 and self._dart_severe(trade_date, code):
             # 중대 악재 공시 = 긴급 전량 청산 (익절 등 다른 신호보다 우선). 미체결 매수는 취소하고 매도가능 잔량 매도
             for o in open_orders:
-                if o["code"] == code and o["side"] == "BUY" and o["odno"] and self._cancel(o["org_no"], o["odno"]):
+                if o["code"] == code and o["side"] == "BUY" and o["odno"] and self._cancel_order(o):
                     self.log.warning("%s 공시 청산 위해 미체결 매수 취소 요청 %s", code, o["odno"])
             if sellable > 0:
                 self._place(trade_date, code, "SELL", sellable, price, DART_EXIT)
@@ -938,7 +1022,7 @@ class TradingBot:
             # 긴급 청산(손절/마감/트레일링): 미체결 매수 잔량 취소 → 이미 체결된 매도가능수량만 즉시 매도
             # ord_psbl_qty 는 증권사가 미체결 매도 수량을 제외해 계산하므로 중복 매도(초과 매도)가 생기지 않음
             for o in open_orders:
-                if o["code"] == code and o["side"] == "BUY" and o["odno"] and self._cancel(o["org_no"], o["odno"]):
+                if o["code"] == code and o["side"] == "BUY" and o["odno"] and self._cancel_order(o):
                     self.log.warning("%s 긴급청산 위해 미체결 매수 취소 요청 %s", code, o["odno"])
             qty = sellable
         elif sig.action == ExitAction.TAKE_PROFIT_PARTIAL:
@@ -982,7 +1066,7 @@ class TradingBot:
             self._kill_notified.add(trade_date)
         for o in self.db.open_orders():  # 미체결 매수 주문 취소
             if o["side"] == "BUY" and o["odno"]:
-                self._cancel(o["org_no"], o["odno"])
+                self._cancel_order(o)
         # 미체결 매도(예: 분할익절 대기)가 있어도 나머지 잔량은 청산.
         # ord_psbl_qty 는 증권사가 이미 접수된 매도 수량을 제외해 계산하므로 초과 매도가 생기지 않음.
         for h in balance["holdings"]:

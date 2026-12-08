@@ -2,6 +2,7 @@
 from unittest.mock import MagicMock
 import pytest
 from test_bot import make_client,FakeResp,token_resp
+from kis_api import KISAPIError,_req_num
 
 
 def detail(odno,side,qty,filled,remaining):
@@ -46,3 +47,45 @@ def test_paper_aggregate_query_uses_same_route_and_scope(tmp_path):
     assert call.kwargs['params']['EXCG_ID_DVSN_CD']=='KRX'
     assert call.kwargs['params']['PDNO']=='000001'
     assert call.kwargs['params']['SLL_BUY_DVSN_CD']=='01'
+
+
+@pytest.mark.parametrize('value',[None,True,False,'','1.5','NaN','Infinity','1e-1'])
+def test_required_integer_quantity_is_not_coerced(value):
+    with pytest.raises(KISAPIError):
+        _req_num({'qty':value},'qty',int)
+
+
+def test_integer_quantity_preserves_exact_digits():
+    assert _req_num({'qty':'9,007,199,254,740,993'},'qty',int)==9007199254740993
+    assert _req_num({'qty':'2.000'},'qty',int)==2
+
+
+@pytest.mark.parametrize('change',[
+    {'ord_qty':'-1'},{'tot_ccld_qty':'-1'},{'rmn_qty':'-1'},
+    {'tot_ccld_qty':'4'},{'rmn_qty':'4'},{'ord_qty':'3.9'},
+    {'tot_ccld_qty':'1.5'},{'rmn_qty':'1.5'},
+])
+def test_invalid_detail_quantities_cannot_become_confirmed_orders(tmp_path,change):
+    row=detail('s1','02',3,2,1);row.update(change)
+    session=MagicMock();session.post.return_value=token_resp()
+    session.get.return_value=FakeResp(200,{'rt_cd':'0','output1':[row]})
+    with pytest.raises(KISAPIError):
+        make_client(tmp_path,session=session).get_today_orders('20260102')
+
+
+def test_partial_cancel_with_unfilled_cancelled_balance_is_valid(tmp_path):
+    row=detail('s1','02',3,1,0);row['cncl_yn']='Y'
+    session=MagicMock();session.post.return_value=token_resp()
+    session.get.return_value=FakeResp(200,{'rt_cd':'0','output1':[row]})
+    result=make_client(tmp_path,session=session).get_today_orders('20260102')
+    assert result[0]['cancelled'] and result[0]['filled_qty']==1
+
+
+@pytest.mark.parametrize('row',[None,[],1,'sensitive-placeholder'])
+def test_invalid_detail_rows_are_fixed_query_errors(tmp_path,row):
+    session=MagicMock();session.post.return_value=token_resp()
+    session.get.return_value=FakeResp(200,{'rt_cd':'0','output1':[row]})
+    with pytest.raises(KISAPIError) as exc:
+        make_client(tmp_path,session=session).get_today_orders('20260102')
+    assert exc.value.msg_cd=='BAD_CCLD'
+    assert 'sensitive-placeholder' not in str(exc.value)
