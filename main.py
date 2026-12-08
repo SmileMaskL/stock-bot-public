@@ -600,6 +600,7 @@ class TradingBot:
             now = self.clock()
             return (self._running and self.risk.is_market_open(now) and is_entry_time(now, self.params)
                     and not self.risk.is_kill_switch(trade_date)
+                    and (self.market_news is None or not self.market_news.pause_reason(now))
                     and self._ai_allows(trade_date, code, require_strong))
         return guard
 
@@ -738,6 +739,7 @@ class TradingBot:
             return SKIPPED
         if side == "BUY" and (not self._running or not is_entry_time(now, self.params)
                               or self.risk.is_kill_switch(trade_date)
+                              or (self.market_news is not None and self.market_news.pause_reason(now))
                               or not self._ai_allows(trade_date, code, reason.startswith(AI_MOMENTUM))):
             self.log.info("진입 허용 시간 경과/Kill-Switch/최신 AI 판단 → 매수 생략: %s", code)
             return SKIPPED
@@ -1180,6 +1182,9 @@ class TradingBot:
             notes = " / ".join(x for x in (mkt.reason, ins.reason) if x)
             if notes:
                 reason += f" / 데이터: {notes}"
+            news_snapshot = getattr(self.market_news, 'snapshot', {})
+            if isinstance(news_snapshot, dict) and news_snapshot.get('snapshot_id'):
+                reason += f" / 뉴스 검증: {news_snapshot['snapshot_id']} ({news_snapshot.get('fetched_at', '')})"
             if limit_price is None:
                 result = self._place(trade_date, code, "BUY", qty, quote["price"], reason)
             else:
@@ -1279,7 +1284,8 @@ def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> 
     holder["bot"] = bot
     if cfg.mode == 'virtual' and cfg.raw.get('free_news', {}).get('enabled'):
         from market_news import MarketNews
-        bot.market_news = MarketNews(cfg.path('report_dir'), clock=now_kst)
+        bot.market_news = MarketNews(cfg.path('report_dir'), clock=now_kst,
+                                     require_fresh=bool(cfg.raw['free_news'].get('require_fresh', False)))
 
     # --- 실시간 시세 (웹소켓, 무료) ---
     rt_cfg = cfg.raw.get("realtime", {})

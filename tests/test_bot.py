@@ -828,6 +828,18 @@ def test_official_news_pause_blocks_entry_then_allows_normal_signal(tmp_path: Pa
     assert len(client.placed) == 1 and client.placed[0][1] == 'BUY'
 
 
+def test_news_failure_does_not_block_stop_loss_and_rechecks_before_send(tmp_path):
+    bars=uptrend_bars(); client=FakeClient(bars)
+    bot,rec,clock=make_bot(tmp_path,client)
+    bot.market_news=MagicMock()
+    bot.market_news.pause_reason.return_value='official source unavailable'
+    assert bot._buy_guard('20250602','005930')() is False
+    assert bot._place('20250602','005930','BUY',1,10000,'ENTRY') == 'SKIPPED'
+    assert client.placed == []
+    assert bot._place('20250602','005930','SELL',1,10000,'STOP_LOSS') == 'SUBMITTED'
+    assert client.placed == [('005930','SELL',1)]
+
+
 def test_bot_kill_switch_liquidates(tmp_path: Path) -> None:
     client = FakeClient(uptrend_bars(), cash=7_000_000)
     client.holdings = [{"code": "005930", "name": "삼성전자", "qty": 100, "ord_psbl_qty": 100, "avg_price": 30000,

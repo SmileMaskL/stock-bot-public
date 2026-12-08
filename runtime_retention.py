@@ -10,6 +10,7 @@ def prune_generated_files(data, today):
     for sub, pattern, days in (
         ('logs', r'bot_(\d{8})\.log', 30),
         ('reports', r'news-(\d{8})\.json', 90),
+        ('reports', r'news-evidence-(\d{8})\.json', 90),
     ):
         folder = root / sub
         if folder.is_symlink() or not folder.is_dir():
