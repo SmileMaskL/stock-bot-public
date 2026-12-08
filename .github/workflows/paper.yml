@@ -9,6 +9,10 @@ on:
         default: check
   schedule:
     - cron: '45 23 * * 0-4'
+    # Retry scheduling if GitHub delays/drops the first event. Workflow concurrency
+    # and completed-segment checks prevent a second trading owner or replay.
+    - cron: '55 23 * * 0-4'
+    - cron: '5 0 * * 1-5'
 permissions:
   contents: read
 env:
