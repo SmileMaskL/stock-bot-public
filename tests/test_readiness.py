@@ -1,4 +1,5 @@
 from readiness import readiness
+from review_schedule import review_schedule
 
 
 def trip(day, reason='ENTRY'):
@@ -34,3 +35,30 @@ def test_future_cohort_has_zero_elapsed_progress():
 def test_readiness_uses_audits_selected_cost_assumption():
     r = readiness(trip('20261209'), [], as_of='2026-12-09', cost_pct=1)
     assert r['estimated_net_pnl'] == -0.01
+
+
+def test_incomplete_review_extends_at_deadline_not_every_daily_check():
+    before = readiness([], [], as_of='2027-02-01')
+    due = readiness([], [], as_of='2027-02-02')
+    later = readiness([], [], as_of='2027-02-03')
+    assert before['next_review_date'] == '2027-02-02'
+    assert due['next_review_date'] == later['next_review_date'] == '2027-02-16'
+    assert due['remaining_days_to_next_review'] == 14
+    assert later['remaining_days_to_next_review'] == 13
+    assert due['extension_reasons'] and not due['live_authorized']
+
+
+def test_elapsed_time_and_full_sample_still_extend_for_unverified_code():
+    rows = sum((trip('20261209') for _ in range(100)), [])
+    r = readiness(rows, [], as_of='2027-03-02')
+    assert r['extension_count'] == 3
+    assert r['next_review_date'] == '2027-03-16'
+    assert not r['live_authorized']
+
+
+def test_complete_evidence_requires_manual_review_never_automatic_live():
+    r = review_schedule({'as_of':'2027-02-02','earliest_observation_review_date':'2027-02-02',
+                         'completed_strategy_round_trips':100,'unverified_gates':[]})
+    assert r['extension_count'] == 0
+    assert r['extension_status'] == 'manual_review_required'
+    assert r['confirmed_live_start_date'] is None

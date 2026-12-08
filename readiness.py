@@ -2,6 +2,7 @@
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from trade_insights import build_round_trips
+from review_schedule import review_schedule
 
 COHORT_START = '2026-12-08'
 
@@ -15,7 +16,7 @@ def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_STAR
              if cutoff <= t.open_date <= t.close_date <= end]
     days = len({r['trade_date'] for r in daily_reports if cutoff <= r['trade_date'] <= end})
     elapsed = max(0, (today-start).days)
-    return {
+    result = {
         'as_of': today.isoformat(), 'cohort_start': cohort_start,
         'cohort_description': 'Free cloud strategy with official-news guard; prior AI-assisted trades excluded',
         'live_authorized': False, 'confirmed_live_start_date': None,
@@ -47,3 +48,5 @@ def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_STAR
             'Regular-session paper samples do not validate pre-market or after-market live performance.',
         ],
     }
+    result.update(review_schedule(result))
+    return result
