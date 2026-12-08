@@ -773,25 +773,37 @@ class TradingBot:
                 raise InvalidOrderError("주문 전송 시각 DB 기록 실패: 전송 차단") from exc
             return True
 
+        def record_uncertain(exc: Exception) -> str:
+            # PENDING_SUBMIT remains recoverable if storage is still unavailable.
+            # Never release the lock or retry the broker request on a journal error.
+            try:
+                self.db.update_order(order_id, status="UNCERTAIN", message=f"{type(exc).__name__}: {exc}"[:200])
+            except Exception as storage_exc:
+                self._handle_error("order_journal", storage_exc, extra="미확정 주문 잠금 유지; DB 복구 후 대사 필요")
+            self._handle_error("place_order", exc, extra=f"{side} {code} {qty}주 - 체결조회로 확인 예정")
+            return UNCERTAIN
+
         try:
             kwargs = {'price':limit_price} if limit_price is not None else {}
             res = self.client.place_order(code, side, qty, order_type=order_type, guard=guard, **kwargs)
         except OrderUncertainError as exc:
-            self.db.update_order(order_id, status="UNCERTAIN", message=str(exc))
-            self._handle_error("place_order", exc, extra=f"{side} {code} {qty}주 - 체결조회로 확인 예정")
-            return UNCERTAIN
+            return record_uncertain(exc)
         except (KISAPIError, InvalidOrderError) as exc:
+            try:
+                self.db.update_order(order_id, status="REJECTED", message=str(exc))
+            except Exception as storage_exc:
+                return record_uncertain(storage_exc)
             self.risk.lock.release(code)
-            self.db.update_order(order_id, status="REJECTED", message=str(exc))
             self._handle_error("place_order", exc, extra=f"{side} {code} {qty}주")
             return REJECTED
         except Exception as exc:  # noqa: BLE001 - 예상 못한 오류: 접수 여부 불확실 → 잠금 유지, 다른 종목 청산은 계속
-            self.db.update_order(order_id, status="UNCERTAIN", message=f"{type(exc).__name__}: {exc}"[:200])
-            self._handle_error("place_order", exc, extra=f"{side} {code} {qty}주 - 체결조회로 확인 예정")
-            return UNCERTAIN
-        with self.db.transaction():
-            self.db.set_order_number(order_id, res["odno"], res["org_no"])
-            self.db.update_order(order_id, status="SUBMITTED", message=res["message"])
+            return record_uncertain(exc)
+        try:
+            with self.db.transaction():
+                self.db.set_order_number(order_id, res["odno"], res["org_no"])
+                self.db.update_order(order_id, status="SUBMITTED", message=res["message"])
+        except Exception as exc:
+            return record_uncertain(exc)
         side_kr = "매수" if side == "BUY" else "매도"
         label = f'지정가 {limit_price:,.0f}원' if limit_price is not None else '시장가'
         msg = f"[주문] {side_kr} {code} {qty}주 {label} (기준가 {ref_price:,.0f}원, {reason}) 주문번호 {res['odno']}"

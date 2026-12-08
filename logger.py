@@ -322,11 +322,11 @@ class TradeRecorder:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            else:
                 self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def bind_account(self, fingerprint: str) -> None:
         """DB 를 특정 MODE+계좌에 묶는다. 다른 계좌의 상태(Kill-Switch/미체결/포지션)가 섞이는 사고 방지."""
