@@ -57,3 +57,67 @@ def test_restart_partial_fill_replay_is_idempotent():
 def test_invalid_fill_cannot_erase_exposure(qty):
     with pytest.raises(ValueError):
         apply_cumulative_fill({'SYNTH':3},dict(code='SYNTH',side='SELL',qty=3),qty)
+
+
+@pytest.mark.parametrize('pending', [None, False, 0, {}, ''])
+def test_unknown_pending_snapshot_cannot_authorize_flat_restart_entry(pending):
+    now = datetime(2026, 12, 8, 16, 1, tzinfo=KST)
+    result = evaluate(
+        now, session_name='nxt_after', venue='NXT', trading_day=True,
+        verified_sessions=('nxt_after',), eligible_venues=('NXT',),
+        quote_code='SYNTH', quote_at=now, bid=100, ask=101,
+        holdings={'SYNTH': 0}, pending=pending, reconciled=True,
+        previous_session='krx_regular',
+    )
+    assert result['blockers'] == ['restored_pending_orders_invalid']
+    assert result['actions'] == []
+    assert result['retained_holdings'] == {'SYNTH': 0}
+    assert result['order_submission_enabled'] is False
+
+
+@pytest.mark.parametrize('pending', [
+    [None],
+    [{'order_id': 'original'}],
+    [{'order_id': True, 'venue': 'KRX'}],
+    [{'order_id': ' original', 'venue': 'KRX'}],
+    [{'order_id': 'original', 'venue': 'not_KRX'}],
+    [{'order_id': 'original', 'venue': 'KRX'}, {'order_id': 'original', 'venue': 'NXT'}],
+    [{'order_id': 1, 'venue': 'KRX'}, {'order_id': '1', 'venue': 'NXT'}],
+])
+def test_malformed_original_order_cannot_generate_transition_cancel_or_erase_exposure(pending):
+    result = scenario(previous_session='krx_regular', pending=pending)
+    assert result['blockers'] == ['restored_pending_orders_invalid']
+    assert result['actions'] == []
+    assert result['retained_holdings'] == {'SYNTH': 3}
+    assert result['order_submission_enabled'] is False
+
+
+def test_distinct_restored_orders_keep_each_original_cancellation_route():
+    pending = json.loads(json.dumps([
+        {'order_id': 'original-krx', 'venue': 'KRX'},
+        {'order_id': 'original-nxt', 'venue': 'NXT'},
+        {'order_id': 3, 'venue': 'SOR'},
+    ]))
+    result = scenario(previous_session='krx_regular', pending=pending)
+    assert result['actions'] == [dict(kind='cancel_intent', **order) for order in pending]
+    assert result['retained_holdings'] == {'SYNTH': 3}
+    assert result['order_submission_enabled'] is False
+
+
+def test_negative_capability_mapping_blocks_rehearsal_exit_intent():
+    result = scenario(verified_sessions={'nxt_after': False}, eligible_venues={'NXT': False})
+    assert result['actions'] == []
+    assert result['blockers']
+    assert result['retained_holdings'] == {'SYNTH': 3}
+
+
+@pytest.mark.parametrize('quote_at', [
+    '2026-12-08T19:51:00+09:00', True, 123, {}, ['2026-12-08'],
+    datetime(2026, 12, 8, 19, 51),
+])
+def test_malformed_restored_quote_time_blocks_without_crashing_or_exit_intent(quote_at):
+    result = scenario(quote_at=quote_at)
+    assert result['blockers'] == ['quote_invalid_or_stale']
+    assert result['actions'] == []
+    assert result['retained_holdings'] == {'SYNTH': 3}
+    assert result['order_submission_enabled'] is False

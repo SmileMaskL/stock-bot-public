@@ -15,6 +15,28 @@ def _valid_holdings(holdings):
     )
 
 
+def _valid_pending(pending):
+    """Only an explicit order list proves empty or routable restored orders."""
+    if not isinstance(pending, (list, tuple)):
+        return False
+    identities = set()
+    for order in pending:
+        if not isinstance(order, dict):
+            return False
+        order_id = order.get('order_id')
+        valid_id = (type(order_id) is int and order_id > 0) or (
+            isinstance(order_id, str) and bool(order_id) and order_id == order_id.strip())
+        if not valid_id or order.get('venue') not in ('KRX', 'NXT', 'SOR'):
+            return False
+        # JSON/import paths may restore the same identifier as 1 or "1".
+        # Keep the original value in intents, but reject ambiguous aliases.
+        identity = str(order_id)
+        if identity in identities:
+            return False
+        identities.add(identity)
+    return True
+
+
 def evaluate(now, *, session_name, venue, trading_day, verified_sessions,
              eligible_venues, quote_code, quote_at, bid, ask, holdings, pending, reconciled,
              previous_session=None):
@@ -27,6 +49,11 @@ def evaluate(now, *, session_name, venue, trading_day, verified_sessions,
         # A malformed restart snapshot is not evidence that the account is
         # flat, nor may its quantities be turned into synthetic exit intents.
         result['blockers'].append('restored_holdings_invalid')
+        return result
+    if not _valid_pending(pending):
+        # None/False/{} are unknown snapshots, not proof of an empty order
+        # queue. A malformed original venue must not produce a cancel intent.
+        result['blockers'].append('restored_pending_orders_invalid')
         return result
     selected = [s for s in plan['current_candidates'] if s['name']==session_name and s['venue']==venue]
     if len(selected)!=1:
@@ -45,7 +72,8 @@ def evaluate(now, *, session_name, venue, trading_day, verified_sessions,
         return result
     if result['blockers']:
         return result
-    age = (now-quote_at).total_seconds() if quote_at and quote_at.tzinfo else None
+    age = ((now-quote_at).total_seconds()
+           if isinstance(quote_at, datetime) and quote_at.tzinfo is not None else None)
     valid = (age is not None and 0 <= age <= 5 and
              all(isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and v>0
                  for v in (bid,ask)) and bid<=ask)

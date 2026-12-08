@@ -33,3 +33,19 @@ JSON은 DB에 연결된 동일 account_scope와 orders 배열을 포함해야 �
 일별 관측의 누락, 중복, 비정상 금액, 대금 불일치, 비용 불일치를 별도로 표시한다.
 동일 날짜라도 조회 시점이 다를 수 있으므로 불일치는 시점·범위·원본 확인 대상이다.
 관측 합계 일치는 최종 정산이나 자료 출처 인증, 실제 수수료율 확정이 아니다.
+
+2026-12-08 공식 자료 재확인:
+공식 legacy 지원 목록에서 모의 일별 주문체결·잔고는 지원 표시가 있으나
+기간별 손익에는 모의 지원 표시가 없다. 현행 기간별 예제도 실전 TR인
+TTTC8715R/TTTC8708R을 사용하고 HTS 0856의 종목별/일별 집계를 설명한다.
+이 자료만으로 모의 주문별 확정 비용 경로가 지원된다고 판단하지 않는다.
+지원 표시가 없다는 사실은 모든 다른 경로의 부재를 증명하지도 않는다.
+
+https://github.com/koreainvestment/open-trading-api/blob/main/legacy/README.md
+https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_period_profit/inquire_period_profit.py
+
+가져온 비용의 날짜·주문번호가 같지만 종목 또는 방향이 충돌하면 해당
+주문은 추가 증권사 식별정보 확인 전까지 매칭에서 제외한다. 다른 날짜의
+주문번호 재사용 및 같은 주문의 정상 부분체결은 별도로 처리한다.
+수수료·세금도 누락·음수·비유한 값을 허용하지 않으며 숫자 확장은 기술적
+한도 안에서 검증한다. 이는 수수료율을 추정하거나 원본을 인증하는 기능이 아니다.

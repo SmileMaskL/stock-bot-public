@@ -2,13 +2,16 @@
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal,InvalidOperation
+from decimal import Decimal,InvalidOperation,localcontext
 import json
 from pathlib import Path
 import re
 
 
 MAX_EVIDENCE_BYTES=5_000_000
+# Technical decimal/output budget, not a broker fee rate or a cost estimate.
+MAX_AMOUNT_DIGITS=128
+RECONCILIATION_PRECISION=MAX_AMOUNT_DIGITS*2+16
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,8 @@ def _evidence_records(evidence):
             qty=amount(row.get('filled_qty'))
             if qty<=0 or qty!=qty.to_integral_value() or amount(row.get('filled_amount'))<=0:
                 raise ValueError('Invalid fill quantity or amount')
+            amount(row.get('commission'))
+            amount(row.get('tax'))
         except (ValueError,TypeError):
             return [],None,['invalid_cost_evidence_record'],'invalid'
     return evidence['orders'],evidence.get('account_scope'),[],'loaded'
@@ -90,10 +95,24 @@ def amount(value):
     try: n=Decimal(str(value))
     except InvalidOperation as exc: raise ValueError('Invalid amount') from exc
     if not n.is_finite() or n<0: raise ValueError('Invalid amount')
+    integer_digits=max(n.adjusted()+1,1)
+    decimal_places=max(-n.as_tuple().exponent,0)
+    if integer_digits+decimal_places>MAX_AMOUNT_DIGITS:
+        raise ValueError('Amount exceeds supported decimal precision')
     return n
 
 
 def reconcile(executions, evidence=None, *, account_scope=None, daily_observations=None):
+    # The imported decimal may legitimately be more precise than the caller's
+    # context. Keep products and accumulated costs exact within the input budget.
+    with localcontext() as context:
+        context.prec=RECONCILIATION_PRECISION
+        context.Emax=RECONCILIATION_PRECISION*2
+        context.Emin=-RECONCILIATION_PRECISION*2
+        return _reconcile(executions,evidence,account_scope=account_scope,daily_observations=daily_observations)
+
+
+def _reconcile(executions, evidence=None, *, account_scope=None, daily_observations=None):
     groups={}
     unidentified=0
     for row in executions:
@@ -108,12 +127,19 @@ def reconcile(executions, evidence=None, *, account_scope=None, daily_observatio
     scope_ok=bool(account_scope and evidence_scope==account_scope)
     keys=[(r.get('trade_date'),str(r.get('odno','')),r.get('code'),r.get('side')) for r in records]
     duplicate=any(n>1 for n in Counter(keys).values())
+    identities={}
+    for key in list(groups)+keys:
+        identities.setdefault(key[:2],set()).add(key[2:])
+    ambiguous={identity for identity,details in identities.items() if len(details)>1}
     matched=set(); issues=list(input_issues); total=Decimal(0); cost_by_day={}
     if records and not scope_ok: issues.append('account_scope_missing_or_mismatch')
     if duplicate: issues.append('duplicate_cost_records')
+    if ambiguous: issues.append('ambiguous_order_identity_requires_broker_context')
     if scope_ok and not duplicate:
         for key,row in zip(keys,records):
             try:
+                if key[:2] in ambiguous:
+                    continue
                 if key not in groups: raise ValueError('unknown_order')
                 g=groups[key]
                 if amount(row.get('filled_qty'))!=g['qty']: raise ValueError('quantity_mismatch')
@@ -127,6 +153,7 @@ def reconcile(executions, evidence=None, *, account_scope=None, daily_observatio
     return {'status':'matched_imported_records' if groups and len(matched)==len(groups) and not issues and not unidentified else 'incomplete',
             'unidentified_execution_rows':unidentified,'orders_with_fills':len(groups),'orders_with_matched_costs':len(matched),
             'orders_missing_costs':len(groups)-len(matched),
+            'ambiguous_order_identities':len(ambiguous),
             'matched_imported_cost_total_krw':format(total,'f') if matched else None,
             'evidence_input_status':input_status,
             'issues':sorted(set(issues)), 'source_authenticity_verified':False,
@@ -134,6 +161,7 @@ def reconcile(executions, evidence=None, *, account_scope=None, daily_observatio
             'live_readiness_passed':False,
             'limitations':['Daily aggregate costs are not assigned pro-rata to individual orders.',
                           'Matching an imported record does not authenticate its broker origin.',
+                          'Conflicting symbol/side for the same dated order number requires additional broker identity context.',
                           'Final settlement and account/period coverage require independent review.']}
 
 

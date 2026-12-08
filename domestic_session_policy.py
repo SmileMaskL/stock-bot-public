@@ -41,6 +41,14 @@ LIVE = (
 )
 
 
+def _valid_capability_collection(values, allowed: set[str]) -> bool:
+    # A string performs substring matching; a mapping only tests its keys even
+    # when their values are False. Neither is evidence of verified capabilities.
+    return isinstance(values, (tuple, list)) and all(
+        isinstance(value, str) and value in allowed for value in values
+    )
+
+
 def session_plan(mode: str, now: datetime, *, trading_day: bool | None = None,
                  verified_sessions: tuple[str, ...] = (),
                  eligible_venues: tuple[str, ...] = ()) -> dict:
@@ -56,6 +64,9 @@ def session_plan(mode: str, now: datetime, *, trading_day: bool | None = None,
         raise ValueError('Timezone-aware datetime required')
     local = now.astimezone(KST)
     sessions = PAPER if mode == 'virtual' else LIVE
+    sessions_valid = _valid_capability_collection(
+        verified_sessions, {session.name for session in PAPER + LIVE})
+    venues_valid = _valid_capability_collection(eligible_venues, {'KRX', 'NXT'})
     candidates = []
     for session in sessions:
         if not session.contains(local):
@@ -63,9 +74,13 @@ def session_plan(mode: str, now: datetime, *, trading_day: bool | None = None,
         reasons = []
         if local.weekday() >= 5 or trading_day is not True:
             reasons.append('trading_day_not_verified')
-        if session.name not in verified_sessions:
+        if not sessions_valid:
+            reasons.append('broker_session_evidence_invalid')
+        if not venues_valid:
+            reasons.append('instrument_venue_evidence_invalid')
+        if not sessions_valid or session.name not in verified_sessions:
             reasons.append('broker_session_not_verified')
-        if session.venue not in eligible_venues:
+        if not venues_valid or session.venue not in eligible_venues:
             reasons.append('instrument_venue_not_verified')
         phase = ('flatten' if local.time() >= time.fromisoformat(session.flatten_at)
                  else 'manage_only' if local.time() >= time.fromisoformat(session.entry_end)

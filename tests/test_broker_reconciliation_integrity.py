@@ -5,6 +5,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from kis_api import KISAPIError
+from logger import TradeRecorder
+from main import ReconciliationStatePersistenceError, TradingBot
+from notifier import Notifier
+from risk_manager import RiskManager
 from test_bot import FakeClient, make_bot, uptrend_bars
 
 
@@ -400,3 +404,264 @@ def test_same_day_close_cannot_expire_order_from_empty_details_and_zero_aggregat
     assert rec._query('SELECT status FROM orders')[0]['status']=='FILLED'
     assert len(rec._query('SELECT * FROM executions'))==1
     assert not bot.risk.lock.is_locked('005930')
+
+
+class DurableBot:
+    """File-backed synthetic restart harness, never a broker-connected bot."""
+    def __init__(self, tmp_path):
+        self.client = FakeClient(uptrend_bars())
+        template, memory, self.clock = make_bot(tmp_path, self.client, watchlist=())
+        self.cfg = template.cfg
+        memory.close()
+        self.path = tmp_path / 'synthetic-recovery.db'
+        self.report_dir = tmp_path / 'reports'
+        self.open()
+        self.oid = self.rec.record_order(
+            code='005930', side='BUY', qty=10, price=100, order_type='MARKET',
+            reason='ENTRY', status='SUBMITTED', odno='synthetic-recovery-order',
+            org_no='synthetic-origin', trade_date='20250602')
+        self.rec.mark_order_sent(self.oid, self.clock() - timedelta(seconds=300))
+        self.row = dict(odno='synthetic-recovery-order', org_no='synthetic-origin',
+                        code='005930', side='BUY', ord_qty=10, filled_qty=5,
+                        avg_price=100.0, remaining_qty=5, cancelled=False,
+                        order_date='20250602', order_time='095500')
+        self.client.cancel_order = MagicMock(return_value={'message': 'synthetic accepted'})
+
+    def open(self):
+        self.rec = TradeRecorder(self.path, self.report_dir)
+        risk = RiskManager(self.cfg.risk, self.cfg.market, self.rec, self.cfg.strategy)
+        self.bot = TradingBot(self.cfg, self.client, self.rec,
+                              Notifier(self.rec, clock=self.clock), risk, clock=self.clock)
+
+    def restart(self):
+        self.rec.close()
+        self.open()
+
+    def reconcile(self, *, cancel=True):
+        self.bot._reconcile_orders(self.clock(), '20250602', allow_cancel=cancel)
+
+
+@pytest.fixture
+def durable_bot(tmp_path):
+    h = DurableBot(tmp_path)
+    try:
+        yield h
+    finally:
+        h.rec.close()
+
+
+@pytest.mark.parametrize('quantity,amount', [(0, 0), (5, 500)])
+def test_restart_cannot_forget_identity_mismatch_or_reassign_aggregate(durable_bot, quantity, amount):
+    h = durable_bot
+    h.client.orders = [{**h.row, 'code': '000660'}]
+    h.reconcile()
+    before = ledger_state(h.rec)
+    h.restart()
+    h.client.orders = []
+    h.client.get_order_totals = MagicMock(return_value={
+        'ord_qty': 10, 'filled_qty': quantity, 'filled_amt': amount,
+    })
+    h.reconcile()
+    h.bot._liquidate_all('20250602', {'holdings': []}, 'KILL_SWITCH')
+    assert ledger_state(h.rec) == before
+    assert h.bot.risk.lock.is_locked('005930')
+    h.client.get_order_totals.assert_not_called()
+    h.client.cancel_order.assert_not_called()
+    assert h.client.placed == []
+
+
+def test_verified_detail_clears_durable_block_and_replay_after_restart_is_idempotent(durable_bot):
+    h = durable_bot
+    h.client.orders = [{**h.row, 'side': 'SELL'}]
+    h.reconcile(cancel=False)
+    h.restart()
+    h.client.orders = [dict(h.row)]
+    h.reconcile(cancel=False)
+    assert h.rec.get_position('005930')['qty'] == 5
+    assert h.oid not in h.bot._identity_blocked_orders
+    h.restart()
+    assert h.oid not in h.bot._identity_blocked_orders
+    h.reconcile(cancel=False)
+    assert [(r['qty'], r['price']) for r in h.rec._query('SELECT * FROM executions')] == [(5, 100.0)]
+    h.client.orders = [{**h.row, 'filled_qty': 10, 'remaining_qty': 0, 'avg_price': 150.0}]
+    h.reconcile(cancel=False)
+    h.restart()
+    h.reconcile(cancel=False)
+    assert [(r['qty'], r['price']) for r in h.rec._query('SELECT * FROM executions ORDER BY id')] == [
+        (5, 100.0), (5, 200.0)]
+    assert h.rec.get_position('005930')['qty'] == 10
+    assert h.rec._query('SELECT status FROM orders')[0]['status'] == 'FILLED'
+    h.client.cancel_order.assert_not_called()
+    assert h.client.placed == []
+
+
+@pytest.mark.parametrize('marker', ['', 'false', 'corrupt', 'null', '0'])
+def test_unknown_persisted_identity_marker_is_blocked_until_matching_detail(durable_bot, marker):
+    h = durable_bot
+    h.rec.set_meta(h.bot.IDENTITY_REVIEW_META_PREFIX + str(h.oid), marker)
+    before = ledger_state(h.rec)
+    h.restart()
+    h.client.orders = []
+    h.client.get_order_totals = MagicMock(side_effect=AssertionError('Unverified aggregate lookup'))
+    h.reconcile()
+    h.bot._liquidate_all('20250602', {'holdings': []}, 'KILL_SWITCH')
+    assert ledger_state(h.rec) == before
+    h.client.cancel_order.assert_not_called()
+    h.client.get_order_totals.assert_not_called()
+    # A temporary missing average can still permit cancelling an independently
+    # identified current-day remainder; it must never fabricate an execution.
+    h.client.orders = [{**h.row, 'avg_price': 0}]
+    h.reconcile()
+    assert h.client.cancel_order.call_count == 1
+    assert h.rec._query('SELECT * FROM executions') == []
+    h.restart()
+    assert h.oid not in h.bot._identity_blocked_orders
+
+
+def test_identity_marker_read_failure_aborts_startup(durable_bot, monkeypatch):
+    h = durable_bot
+    monkeypatch.setattr(h.rec, 'get_meta', MagicMock(side_effect=OSError('Synthetic read failure')))
+    with pytest.raises(ReconciliationStatePersistenceError, match='읽기 실패'):
+        TradingBot(h.cfg, h.client, h.rec, Notifier(h.rec, clock=h.clock),
+                   RiskManager(h.cfg.risk, h.cfg.market, h.rec, h.cfg.strategy), clock=h.clock)
+    h.client.cancel_order.assert_not_called()
+    assert h.client.placed == []
+
+
+def test_identity_marker_write_failure_keeps_current_process_guard_and_symbol_lock(durable_bot, monkeypatch):
+    h = durable_bot
+    h.client.orders = [{**h.row, 'code': '000660'}]
+    before = ledger_state(h.rec)
+    monkeypatch.setattr(h.rec, 'set_meta', MagicMock(side_effect=OSError('Synthetic write failure')))
+    with pytest.raises(ReconciliationStatePersistenceError, match='저장 실패'):
+        h.reconcile()
+    assert h.oid in h.bot._identity_blocked_orders
+    assert h.bot.risk.lock.is_locked('005930')
+    h.client.orders = []
+    h.client.get_order_totals = MagicMock(side_effect=AssertionError('Unverified aggregate lookup'))
+    with pytest.raises(ReconciliationStatePersistenceError, match='저장 실패'):
+        h.reconcile()
+    h.bot._liquidate_all('20250602', {'holdings': []}, 'KILL_SWITCH')
+    assert ledger_state(h.rec) == before
+    h.client.get_order_totals.assert_not_called()
+    h.client.cancel_order.assert_not_called()
+    assert h.client.placed == []
+
+
+def test_identity_clear_write_failure_retains_durable_guard_without_partial_fill(durable_bot, monkeypatch):
+    h = durable_bot
+    h.client.orders = [{**h.row, 'code': '000660'}]
+    h.reconcile()
+    before = ledger_state(h.rec)
+    h.client.orders = [dict(h.row)]
+    with monkeypatch.context() as patch:
+        patch.setattr(h.rec, 'set_meta', MagicMock(side_effect=OSError('Synthetic clear failure')))
+        with pytest.raises(ReconciliationStatePersistenceError, match='저장 실패'):
+            h.reconcile()
+        h.bot._liquidate_all('20250602', {'holdings': []}, 'KILL_SWITCH')
+    assert ledger_state(h.rec) == before
+    h.restart()
+    h.client.orders = []
+    h.client.get_order_totals = MagicMock(side_effect=AssertionError('Unverified aggregate lookup'))
+    h.reconcile()
+    h.client.cancel_order.assert_not_called()
+    h.client.get_order_totals.assert_not_called()
+    assert ledger_state(h.rec) == before
+    h.client.orders = [dict(h.row)]
+    h.reconcile(cancel=False)
+    assert h.rec.get_position('005930')['qty'] == 5
+    assert len(h.rec._query('SELECT * FROM executions')) == 1
+
+
+def test_durable_identity_marker_is_scoped_to_original_order_id(durable_bot):
+    h = durable_bot
+    h.client.orders = [{**h.row, 'code': '000660'}]
+    h.reconcile()
+    other_id = h.rec.record_order(
+        code='000660', side='BUY', qty=2, price=100, order_type='MARKET',
+        reason='ENTRY', status='SUBMITTED', odno='other-synthetic-order',
+        org_no='synthetic-origin', trade_date='20250602')
+    h.rec.mark_order_sent(other_id, h.clock() - timedelta(seconds=300))
+    h.restart()
+    h.client.orders = [{**h.row, 'odno': 'other-synthetic-order', 'code': '000660',
+                        'ord_qty': 2, 'filled_qty': 0, 'avg_price': 0, 'remaining_qty': 2}]
+    h.reconcile()
+    assert h.oid in h.bot._identity_blocked_orders
+    assert other_id not in h.bot._identity_blocked_orders
+    assert [call.args[1] for call in h.client.cancel_order.call_args_list] == ['other-synthetic-order']
+    assert h.rec._query('SELECT * FROM executions') == []
+    assert h.client.placed == []
+
+
+@pytest.mark.parametrize('entry', ['cycle', 'forever'])
+def test_safety_marker_storage_failure_escapes_retry_loops_and_closes_submission_guards(
+        durable_bot, monkeypatch, entry):
+    h = durable_bot
+    h.client.orders = [{**h.row, 'code': '000660'}]
+    before = ledger_state(h.rec)
+    monkeypatch.setattr(h.rec, 'set_meta', MagicMock(side_effect=OSError('Synthetic write failure')))
+    h.bot._sleep = MagicMock(side_effect=AssertionError('Must not retry a failed safety-state write'))
+    with pytest.raises(ReconciliationStatePersistenceError, match='저장 실패'):
+        if entry == 'cycle':
+            h.bot.run_once(h.clock())
+        else:
+            h.bot.run_forever()
+    assert h.bot._market_guard() is False
+    assert h.bot._buy_guard('20250602', '005930')() is False
+    for side in ('BUY', 'SELL'):
+        assert h.bot._place('20250602', '000660', side, 1, 100, 'ENTRY') == 'SKIPPED'
+    assert h.bot._cancel('synthetic-origin', 'unknown-synthetic-order') is False
+    assert ledger_state(h.rec) == before
+    h.bot._sleep.assert_not_called()
+    h.client.cancel_order.assert_not_called()
+    assert h.client.placed == []
+    # A caller swallowing the first exception cannot turn stop/deadline into a
+    # successful run. The runner needs the nonzero exit to preserve dirty=True.
+    h.bot.stop()
+    with pytest.raises(ReconciliationStatePersistenceError):
+        h.bot.run_forever(exit_at=h.clock().time())
+
+
+@pytest.mark.parametrize('argv', [[], ['--once'], ['--check']])
+def test_cli_cannot_report_success_after_safety_state_write_failure(durable_bot, monkeypatch, argv):
+    import main as main_mod
+
+    h = durable_bot
+    h.client.orders = [{**h.row, 'code': '000660'}]
+    monkeypatch.setattr(h.rec, 'set_meta', MagicMock(side_effect=OSError('Synthetic write failure')))
+    with pytest.raises(ReconciliationStatePersistenceError):
+        h.reconcile()
+    monkeypatch.setattr(main_mod, 'build_bot', lambda *_: h.bot)
+    monkeypatch.setattr(main_mod, 'keep_system_awake', lambda *_: False)
+    monkeypatch.setattr(main_mod, 'disable_console_quick_edit', lambda: False)
+    monkeypatch.setattr(main_mod.signal, 'signal', lambda *_: None)
+    assert main_mod.main(argv) == 1
+    h.client.cancel_order.assert_not_called()
+    assert h.client.placed == []
+
+
+def test_cli_startup_read_failure_returns_nonzero_without_starting_bot(monkeypatch):
+    import main as main_mod
+
+    monkeypatch.setattr(main_mod, 'build_bot', MagicMock(side_effect=
+                        ReconciliationStatePersistenceError('Synthetic safety-state read failure')))
+    assert main_mod.main(['--check']) == 1
+
+
+@pytest.mark.parametrize('failure', ['first_log', 'notification_and_fallback_log'])
+def test_diagnostic_failure_cannot_mask_fatal_safety_state_storage_error(durable_bot, monkeypatch, failure):
+    h = durable_bot
+    h.client.orders = [{**h.row, 'code': '000660'}]
+    before = ledger_state(h.rec)
+    monkeypatch.setattr(h.rec, 'set_meta', MagicMock(side_effect=OSError('Synthetic write failure')))
+    if failure == 'first_log':
+        monkeypatch.setattr(h.bot.log, 'error', MagicMock(side_effect=OSError('Synthetic log failure')))
+    else:
+        monkeypatch.setattr(h.bot.notifier, 'error', MagicMock(side_effect=OSError('Synthetic notify failure')))
+        monkeypatch.setattr(h.bot.log, 'exception', MagicMock(side_effect=OSError('Synthetic fallback log failure')))
+    with pytest.raises(ReconciliationStatePersistenceError, match='저장 실패'):
+        h.bot.run_once(h.clock())
+    assert ledger_state(h.rec) == before
+    assert h.bot._cancel('synthetic-origin', 'synthetic-recovery-order') is False
+    h.client.cancel_order.assert_not_called()
+    assert h.client.placed == []

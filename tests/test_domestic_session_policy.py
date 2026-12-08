@@ -55,3 +55,28 @@ def test_timezone_and_exit_phases():
 def test_all_sessions_leave_reconciliation_time_before_close():
     for s in LIVE:
         assert s.start < s.entry_end < s.flatten_at < s.end
+
+
+@pytest.mark.parametrize('sessions,venues', [
+    ('not_nxt_after', 'NOT_NXT'),
+    ({'nxt_after': False}, {'NXT': False}),
+    (None, ('NXT',)),
+    (('nxt_after',), None),
+    (('nxt_after', False), ('NXT',)),
+    (('nxt_after',), ('NXT', 'unverified venue')),
+])
+def test_malformed_capability_evidence_cannot_verify_live_session(sessions, venues):
+    result = plan('real', '2026-12-08T17:00:00+09:00', trading_day=True,
+                  verified_sessions=sessions, eligible_venues=venues)
+    nxt = next(s for s in result['current_candidates'] if s['name'] == 'nxt_after')
+    assert nxt['time_and_capability_checks_passed'] is False
+    assert any(reason.endswith('_evidence_invalid') for reason in nxt['blocking_reasons'])
+    assert result['order_submission_enabled'] is False
+
+
+def test_explicit_json_capability_lists_keep_preview_checks_without_live_permission():
+    result = plan('real', '2026-12-08T17:00:00+09:00', trading_day=True,
+                  verified_sessions=['nxt_after'], eligible_venues=['NXT'])
+    nxt = next(s for s in result['current_candidates'] if s['name'] == 'nxt_after')
+    assert nxt['time_and_capability_checks_passed'] is True
+    assert result['order_submission_enabled'] is False

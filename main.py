@@ -50,6 +50,10 @@ ORDER_MATCH_WINDOW_SEC = 60
 NOTHING_TO_CANCEL_CODES = {"40330000"}   # 모의투자 "정정/취소할 수량이 없습니다" (2026-11-25 실측)
 
 
+class ReconciliationStatePersistenceError(RuntimeError):
+    """Safety-state storage failed; do not publish a clean runner checkpoint."""
+
+
 def account_fingerprint(mode: str, account_no: str, prdt_cd: str) -> str:
     return hashlib.sha256(f"{mode}:{account_no}:{prdt_cd}".encode()).hexdigest()[:16]
 
@@ -74,6 +78,7 @@ class TradingBot:
     HEARTBEAT_SEC = 300
     GRADE_RETRY_SEC = 600   # AI 채점 실패/부분 실패 시 재시도 간격
     GRADE_MAX_TRIES = 3
+    IDENTITY_REVIEW_META_PREFIX = "order_identity_review:v1:"
 
     def __init__(self, config: AppConfig, client: KISClient, recorder: TradeRecorder, notifier: Notifier,
                  risk: RiskManager, clock: Callable[[], datetime] = now_kst,
@@ -111,7 +116,17 @@ class TradingBot:
         self._kill_notified: set[str] = set()
         self._ambiguous_notified: set[int] = set()
         self._reconciliation_notified: set[tuple[int, str]] = set()
-        self._identity_blocked_orders: set[int] = set()
+        # A restart must not turn an unresolved identity mismatch into a
+        # trusted aggregate fill or cancellation. Unknown marker values stay
+        # blocked; read failures abort startup instead of silently clearing it.
+        self._fatal_reconciliation_error: ReconciliationStatePersistenceError | None = None
+        try:
+            self._identity_blocked_orders: set[int] = {
+                order["id"] for order in self.db.open_orders()
+                if self.db.get_meta(self.IDENTITY_REVIEW_META_PREFIX + str(order["id"])) not in (None, "verified")
+            }
+        except Exception as exc:
+            raise ReconciliationStatePersistenceError("주문 안전 상태 읽기 실패 → 자동매매 시작 보류") from exc
         self._cancel_requested: set[str] = set()
         self._last_error: dict[str, float] = {}
         bt = config.backtest
@@ -143,6 +158,7 @@ class TradingBot:
     # ==================================================================
     def run_forever(self, exit_at: time | None = None) -> None:
         """exit_at: 이 시각(당일)이 되면 안전하게 종료 (작업 스케줄러용)."""
+        self._require_reconciliation_state()
         start = self.clock()
         deadline = datetime.combine(start.date(), exit_at, tzinfo=start.tzinfo) if exit_at else None
         if deadline and start >= deadline:
@@ -165,7 +181,7 @@ class TradingBot:
                     break
                 try:
                     active = self.run_once(self.clock())
-                except KeyboardInterrupt:
+                except (KeyboardInterrupt, ReconciliationStatePersistenceError):
                     raise
                 except Exception as exc:  # noqa: BLE001 - 루프는 절대 죽지 않게
                     self._handle_error("main_loop", exc)
@@ -224,6 +240,7 @@ class TradingBot:
 
     def run_once(self, now: datetime) -> bool:
         """한 사이클 실행. 장중이면 True, 대기 모드면 False. 장중에는 매매일지를 주기적으로 갱신."""
+        self._require_reconciliation_state()
         active = self._run_cycle(now)
         if active and self.doc is not None:
             self.doc.maybe_render(now.strftime("%Y%m%d"))
@@ -301,6 +318,8 @@ class TradingBot:
         if market_open or self.db.open_orders():
             try:
                 self._reconcile_orders(now, trade_date, allow_cancel=market_open)
+            except ReconciliationStatePersistenceError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 reconcile_ok = False
                 self._handle_error("reconcile", exc, extra="신규 매수 보류, 청산 감시는 계속")
@@ -485,6 +504,7 @@ class TradingBot:
     # 주문 대사 (체결 확인 / 응답유실 주문 매칭 / 미체결 타임아웃 취소 / 잠금 갱신)
     # ==================================================================
     def _reconcile_orders(self, now: datetime, today: str, *, allow_cancel: bool) -> None:
+        self._require_reconciliation_state()
         open_orders = self.db.open_orders()
         by_date: dict[str, list[dict[str, Any]]] = {}
         for o in open_orders:
@@ -538,7 +558,6 @@ class TradingBot:
                         "체결조회 주문 식별정보가 원장과 다름 → 기록·취소 보류 후 재조회")
                     still_open.append(order["code"])
                     continue
-                self._identity_blocked_orders.discard(order["id"])
                 if not self._apply_fill(order, api):
                     still_open.append(order["code"])        # 불완전/모순 응답 → 확정하지 않고 다음 조회에서 재시도
                     # 체결 기록은 보류해도, 주문번호가 확인된 미체결 잔량은 타임아웃 시 취소 (기록과 취소를 분리)
@@ -618,7 +637,7 @@ class TradingBot:
 
     def _market_guard(self) -> bool:
         """전송 직전(재시도 포함) 장 운영시간 재확인용."""
-        return self.risk.is_market_open(self.clock())
+        return self._fatal_reconciliation_error is None and self.risk.is_market_open(self.clock())
 
     def _ai_allows(self, trade_date: str, code: str, require_strong: bool = False) -> bool:
         """최신 AI 합의 기준 매수 허용 여부 (분석이 도중에 갱신돼 '매수 중단'이 됐을 수 있음).
@@ -634,7 +653,8 @@ class TradingBot:
     def _buy_guard(self, trade_date: str, code: str, require_strong: bool = False) -> Callable[[], bool]:
         def guard() -> bool:
             now = self.clock()
-            return (self._running and self.risk.is_market_open(now) and is_entry_time(now, self.params)
+            return (self._fatal_reconciliation_error is None
+                    and self._running and self.risk.is_market_open(now) and is_entry_time(now, self.params)
                     and not self.risk.is_kill_switch(trade_date)
                     and (not self.cfg.raw.get('news_selection',{}).get('enabled') or code in self._scan_codes(trade_date))
                     and (self.market_news is None or not self.market_news.pause_reason(now))
@@ -645,7 +665,8 @@ class TradingBot:
         now = self.clock()
         if now.tzinfo is None:
             now = now.replace(tzinfo=KST)
-        return (order.get("trade_date") == now.astimezone(KST).strftime("%Y%m%d")
+        return (self._fatal_reconciliation_error is None
+                and order.get("trade_date") == now.astimezone(KST).strftime("%Y%m%d")
                 and order["id"] not in self._identity_blocked_orders)
 
     def _cancel_order(self, order: dict[str, Any], *, org_no: str | None = None) -> bool:
@@ -656,7 +677,8 @@ class TradingBot:
         return self._cancel(origin, order["odno"])
 
     def _cancel(self, org_no: str, odno: str) -> bool:
-        if odno in self._cancel_requested or not self._market_guard():
+        if (self._fatal_reconciliation_error is not None
+                or odno in self._cancel_requested or not self._market_guard()):
             return False
         # Cover direct callers too; reused ODNOs across dates must not cancel
         # an unresolved older order, nor bypass an identity mismatch barrier.
@@ -698,6 +720,11 @@ class TradingBot:
     def _notify_reconciliation_issue_once(self, order: dict[str, Any], issue: str, detail: str) -> None:
         if issue == "order_identity_mismatch":
             self._identity_blocked_orders.add(order["id"])
+            self.risk.lock.acquire(order["code"], order["side"])
+            # Safety state is not optional diagnostic output. A failed write
+            # must stop the runner while the memory guard and symbol lock
+            # remain active. Persist before optional diagnostic dedup.
+            self._write_identity_review(order, "blocked")
         key = (order["id"], issue)
         if key in self._reconciliation_notified:
             return
@@ -712,6 +739,35 @@ class TradingBot:
             self.notifier.error(message)
         except Exception:
             self.log.exception("대사 검토 알림 실패")
+
+    def _clear_identity_block(self, order: dict[str, Any]) -> None:
+        if order["id"] in self._identity_blocked_orders:
+            # Called only after matching the actual detail identity. Persist
+            # first: storage failure must leave automatic cancellation blocked.
+            self._write_identity_review(order, "verified")
+            self._identity_blocked_orders.discard(order["id"])
+
+    def _require_reconciliation_state(self) -> None:
+        if self._fatal_reconciliation_error is not None:
+            raise self._fatal_reconciliation_error
+
+    def _write_identity_review(self, order: dict[str, Any], state: str) -> None:
+        self._require_reconciliation_state()
+        try:
+            self.db.set_meta(self.IDENTITY_REVIEW_META_PREFIX + str(order["id"]), state)
+        except Exception as exc:
+            error = ReconciliationStatePersistenceError("주문 안전 상태 저장 실패 → 자동매매 중단·복구 검토 필요")
+            self._fatal_reconciliation_error = error
+            try:
+                self.log.error(str(error))
+                try:
+                    self.notifier.error(str(error))
+                except Exception:
+                    self.log.exception("안전 상태 저장 실패 알림 전송 실패")
+            finally:
+                # Disk failure can also break logging/notification. Never let
+                # a diagnostic exception mask the fatal exit classification.
+                raise error from exc
 
     def _match_unknown_order(self, order: dict[str, Any], api_orders: list[dict[str, Any]], used: set[str],
                              now: datetime, past_day: bool) -> bool:
@@ -767,7 +823,7 @@ class TradingBot:
             self._notify_reconciliation_issue_once(order, "order_identity_mismatch",
                 "체결조회 주문 식별정보 불일치 → 체결 반영 보류")
             return False
-        self._identity_blocked_orders.discard(order["id"])
+        self._clear_identity_block(order)
         prev_qty, new_total = order.get("filled_qty", 0), api.get("filled_qty")
         if (any(type(qty) is not int or qty < 0 for qty in (order["qty"], prev_qty, new_total))
                 or order["qty"] <= 0):
@@ -839,6 +895,8 @@ class TradingBot:
     # ==================================================================
     def _place(self, trade_date: str, code: str, side: str, qty: int, ref_price: float, reason: str,
                *, limit_price: float | None = None) -> str:
+        if self._fatal_reconciliation_error is not None:
+            return SKIPPED
         if self.cfg.is_real and reason == TEST_ORDER:
             self.log.error("실전 모드 시험 주문 차단")
             return SKIPPED
@@ -1470,6 +1528,7 @@ def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> 
 
 def run_check(bot: TradingBot) -> int:
     """주문 없이 연결만 점검: 토큰 발급 → 잔고 조회 → 매매일지 폴더 쓰기 확인."""
+    bot._require_reconciliation_state()
     print(f"[1/3] 서버 연결 ({bot.cfg.mode}: {bot.cfg.domain}) ...")
     try:
         bot.client.get_token()
@@ -1696,6 +1755,8 @@ def run_order_test(bot: TradingBot, code: str, fill_timeout: float = 120.0) -> i
     # 매수 이후 어느 단계에서 예외가 나도(잔고 조회 실패 등) 시험 매수분을 정리하고 실패로 종료
     try:
         return trade_flow()
+    except ReconciliationStatePersistenceError:
+        raise
     except Exception as exc:  # noqa: BLE001
         return recover(f"시험 주문 진행 중 오류: {type(exc).__name__}: {exc}")
 
@@ -1750,6 +1811,9 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, AccountMismatchError) as exc:
         print(f"[설정 오류] {exc}")
         return 2
+    except ReconciliationStatePersistenceError as exc:
+        print(f"[안전 상태 오류] {exc}")
+        return 1
     except KISAPIError as exc:
         print(f"[API 오류] {exc}")
         return 1
@@ -1783,6 +1847,11 @@ def main(argv: list[str] | None = None) -> int:
             if keep_system_awake(True):
                 bot.log.info("봇 실행 중 PC 절전 방지 켜짐 (종료 시 자동 해제)")
             bot.run_forever(exit_at=exit_at)
+    except ReconciliationStatePersistenceError as exc:
+        # A nonzero child exit preserves the runner's durable dirty marker.
+        # A safety-state write failure must never become a clean handoff.
+        print(f"[안전 상태 오류] {exc}")
+        return 1
     finally:
         keep_system_awake(False)
         instance_lock.release()

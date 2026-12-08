@@ -17,7 +17,9 @@ import zipfile
 
 from build_runtime_candidate import ROOT, build
 
-SELECT = 'uncertain or partial or duplicate or cancel or kill_switch or restart or bounded or limit or timeout or journal or capital'
+CRITICAL_SUITES = ('test_broker_reconciliation_integrity.py', 'test_paper_daily_query.py')
+SELECT = ('uncertain or partial or duplicate or cancel or kill_switch or restart or bounded or limit or timeout or journal or capital'
+          + ''.join(' or ' + Path(name).stem for name in CRITICAL_SUITES))
 
 
 def verify(output):
@@ -44,6 +46,13 @@ def verify(output):
         capital_tests=(ROOT/'tests'/'test_capital_guard.py').read_text(encoding='utf-8')
         (runtime/'test_capital_guard.py').write_text(
             capital_tests.replace('from test_bot import','from test_candidate_acceptance import'), encoding='utf-8')
+        # Exercise the current order-identity/restart and broker response gates
+        # against the transformed runtime, not only the source checkout.
+        # These synthetic fixtures remain outside the candidate ZIP.
+        for name in CRITICAL_SUITES:
+            source=(ROOT/'tests'/name).read_text(encoding='utf-8')
+            (runtime/name).write_text(
+                source.replace('from test_bot import','from test_candidate_acceptance import'), encoding='utf-8')
         (runtime/'conftest.py').write_text('''import socket
 from pathlib import Path
 import pytest
@@ -63,13 +72,14 @@ def prohibit_external_network(monkeypatch):
 ''',encoding='utf-8')
         env={k:v for k,v in os.environ.items() if not k.startswith(('KIS_','ANTHROPIC_','OPENAI_','DART_','STATE_','GH_','GITHUB_'))}
         env.pop('PYTHONPATH',None)
-        p=subprocess.run([sys.executable,'-m','pytest','-q','test_candidate_acceptance.py','test_order_journal_gate.py','test_capital_guard.py','-k',SELECT,
+        p=subprocess.run([sys.executable,'-m','pytest','-q','test_candidate_acceptance.py','test_order_journal_gate.py','test_capital_guard.py',*CRITICAL_SUITES,'-k',SELECT,
                           '--junitxml=acceptance.xml','--basetemp='+str(base/'pytest')],
                          cwd=runtime,env=env,capture_output=True,timeout=180)
         report={'status':'failed' if p.returncode else 'passed','live_approved':False,
                 'network':'blocked','production_state_access':'none',
                 'candidate_sha256':hashlib.sha256(bundle.read_bytes()).hexdigest(),
-                'runtime_hashes':manifest['files'], 'selection':SELECT}
+                'runtime_hashes':manifest['files'], 'selection':SELECT,
+                'critical_suites':list(CRITICAL_SUITES)}
         if (runtime/'acceptance.xml').exists():
             suites=ET.parse(runtime/'acceptance.xml').getroot()
             report['tests']=sum(int(s.get('tests',0)) for s in suites.iter('testsuite'))
