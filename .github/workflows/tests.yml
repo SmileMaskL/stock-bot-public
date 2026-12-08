@@ -1,5 +1,11 @@
 name: Offline tests
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Isolated offline checks at 10:15 and 13:15 KST; no broker secrets/state.
+    - cron: '15 1,4 * * 1-5'
 permissions:
   contents: read
 jobs:
