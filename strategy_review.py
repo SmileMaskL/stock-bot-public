@@ -9,6 +9,12 @@ from trade_insights import LEARNED_KINDS, entry_kind_of
 COHORT_START = '20261208'
 
 
+def entry_provenance(reason):
+    reason = reason or ''
+    match = re.search(r' / source_commit ([0-9a-f]{40})(?= /|$)', reason)
+    return (match.group(1) if match else 'unknown', ' / 뉴스선정 ' in reason)
+
+
 def episodes(rows, cost_pct=0.23):
     active, closed = {}, []
     for row in rows:
@@ -19,7 +25,10 @@ def episodes(rows, cost_pct=0.23):
             cur = active.setdefault(code, dict(code=code, open_date=row['trade_date'],
                 entry_kind=entry_kind_of(row.get('reason')), entry_reason=row.get('reason') or '',
                 qty=0, bought_qty=0, entry_notional=0., sale_notional=0., gross_pnl=0.,
-                exit_reasons=[], known=True))
+                exit_reasons=[], known=True, entry_provenance=[]))
+            provenance = entry_provenance(row.get('reason'))
+            if provenance not in cur['entry_provenance']:
+                cur['entry_provenance'].append(provenance)
             cur['qty'] += qty; cur['bought_qty'] += qty; cur['entry_notional'] += qty*price
         elif row['side'] == 'SELL' and code in active:
             cur = active[code]
@@ -32,6 +41,9 @@ def episodes(rows, cost_pct=0.23):
             if cur['qty'] <= 0:
                 if cur['qty'] == 0 and cur['known'] and cur['entry_kind'] in LEARNED_KINDS:
                     cur['close_date'] = row['trade_date']
+                    origins = cur['entry_provenance']
+                    cur['source_commit'] = origins[0][0] if len(origins)==1 else 'mixed'
+                    cur['news_cohort'] = ('news_marked' if origins[0][1] else 'without_news_marker') if len(origins)==1 else 'mixed_entry_provenance'
                     cur['avg_entry_price'] = cur['entry_notional']/cur['bought_qty']
                     cur['estimated_cost'] = cur['sale_notional']*cost_pct/100
                     cur['estimated_net_pnl'] = cur['gross_pnl']-cur['estimated_cost']
@@ -101,8 +113,11 @@ def review(rows, cost_pct=0.23):
             'completed_episodes':trades,
             'performance_evidence':performance_evidence(after),
             'news_strategy_validation':{
-                'news_marked':summarize([t for t in after if ' / 뉴스선정 ' in t['entry_reason']]),
-                'without_news_marker':summarize([t for t in after if ' / 뉴스선정 ' not in t['entry_reason']]),
+                'news_marked':summarize([t for t in after if t['news_cohort']=='news_marked']),
+                'without_news_marker':summarize([t for t in after if t['news_cohort']=='without_news_marker']),
+                'mixed_entry_provenance':summarize([t for t in after if t['news_cohort']=='mixed_entry_provenance']),
+                'by_source_commit':{commit:summarize([t for t in after if t['source_commit']==commit])
+                                    for commit in sorted({t['source_commit'] for t in after})},
                 'status':'controlled_comparison_incomplete', 'profitability_verified':False,
                 'blocking_evidence':['Order-level settled costs not verified',
                                      'No concurrent comparable baseline or out-of-sample market-regime coverage',

@@ -63,3 +63,36 @@ def test_news_comparison_uses_order_marker_not_just_calendar_date():
     r=review(old+news)['news_strategy_validation']
     assert r['news_marked']['trades']==1 and r['without_news_marker']['trades']==1
     assert not r['profitability_verified']
+
+
+def test_scale_in_with_changed_news_policy_is_not_new_strategy_evidence():
+    rows=pair('20261208',pnl=3)
+    extra=dict(rows[0],reason=rows[0]['reason']+' / 뉴스선정 synthetic')
+    rows.insert(1,extra)
+    rows[-1]['qty']=2
+    r=review(rows)['news_strategy_validation']
+    assert r['news_marked']['trades']==0
+    assert r['without_news_marker']['trades']==0
+    assert r['mixed_entry_provenance']['trades']==1
+
+
+def test_different_commits_on_scale_in_are_not_attributed_to_first_commit():
+    rows=pair('20261208',pnl=3)
+    rows[0]['reason']+=' / source_commit '+'a'*40+' / 뉴스선정 synthetic'
+    extra=dict(rows[0],reason=rows[0]['reason'].replace('a'*40,'b'*40))
+    rows.insert(1,extra)
+    rows[-1]['qty']=2
+    r=review(rows)['news_strategy_validation']
+    assert r['news_marked']['trades']==0
+    assert r['by_source_commit']['mixed']['trades']==1
+
+
+def test_identical_version_partial_fills_stay_one_version_cohort():
+    rows=pair('20261208',pnl=3)
+    rows[0]['reason']+=' / source_commit '+'c'*40+' / 뉴스선정 synthetic'
+    rows.insert(1,dict(rows[0]))
+    rows[-1]['qty']=2
+    r=review(rows)['news_strategy_validation']
+    assert r['news_marked']['trades']==1
+    assert r['by_source_commit']['c'*40]['trades']==1
+    assert not r['profitability_verified']
