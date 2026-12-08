@@ -2,6 +2,7 @@
 import argparse
 import json
 import sqlite3
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from trade_insights import build_round_trips
@@ -13,10 +14,12 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
     date.fromisoformat(end_date)
     if not 0 <= cost_pct <= 10:
         raise ValueError('Invalid estimated cost percentage')
-    with sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
         rows = [dict(r) for r in db.execute('SELECT * FROM executions ORDER BY ts,id')]
         daily = [dict(r) for r in db.execute('SELECT * FROM daily_reports ORDER BY trade_date')]
+        has_balances = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='balances'").fetchone()
+        balances = [dict(r) for r in db.execute('SELECT ts,trade_date,total_equity FROM balances ORDER BY id')] if has_balances else []
     gross = build_round_trips(rows, 0)
     net = build_round_trips(rows, cost_pct)
     kinds = sorted({t.kind for t in net})
@@ -32,7 +35,7 @@ def audit(db_path, end_date='2026-12-20', cost_pct=0.23):
         'by_entry_kind': {k: {'trades': sum(t.kind == k for t in net),
                             'estimated_net_pnl': round(sum(t.pnl for t in net if t.kind == k), 2)} for k in kinds},
         'daily_account_reports': daily,
-        'live_readiness_observation': readiness(rows, daily, cost_pct=cost_pct),
+        'live_readiness_observation': readiness(rows, daily, cost_pct=cost_pct, balances=balances),
         'strategy_comparison': review(rows, cost_pct),
         'limitations': ['Estimated costs are not broker settlement amounts.',
                        'Small sample; historical filter comparisons do not establish future returns.',

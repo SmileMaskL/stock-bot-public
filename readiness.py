@@ -3,12 +3,13 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from trade_insights import build_round_trips
 from review_schedule import review_schedule
+from equity_risk import equity_risk
 from readiness_blockers import assessment_requirements
 
 COHORT_START = '2026-12-08'
 
 
-def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_START, cost_pct=0.23):
+def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_START, cost_pct=0.23, balances=None):
     today = date.fromisoformat(as_of) if as_of else datetime.now(ZoneInfo('Asia/Seoul')).date()
     start = date.fromisoformat(cohort_start)
     cutoff = start.strftime('%Y%m%d')
@@ -49,6 +50,7 @@ def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_STAR
             'Regular-session paper samples do not validate pre-market or after-market live performance.',
         ],
     }
+    result['equity_risk'] = equity_risk(balances or [], start_date=cohort_start, as_of=today.isoformat())
     result['assessment'] = assessment_requirements()
     result.update(review_schedule(result))
     return result
