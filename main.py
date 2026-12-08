@@ -729,6 +729,9 @@ class TradingBot:
     # ==================================================================
     def _place(self, trade_date: str, code: str, side: str, qty: int, ref_price: float, reason: str,
                *, limit_price: float | None = None) -> str:
+        if self.cfg.is_real and reason == TEST_ORDER:
+            self.log.error("실전 모드 시험 주문 차단")
+            return SKIPPED
         now = self.clock()  # 조회/재시도로 시간이 흘렀을 수 있으므로 주문 직전에 다시 확인
         if not self.risk.is_market_open(now):
             self.log.warning("장 운영시간이 아니므로 주문하지 않음: %s %s", side, code)

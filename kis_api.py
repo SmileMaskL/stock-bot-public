@@ -766,8 +766,9 @@ class KISClient:
         if order_type == "MARKET":
             ord_dvsn, unpr = "01", "0"
         elif order_type == "LIMIT":
-            if price <= 0:
-                raise InvalidOrderError("지정가 주문은 가격이 0보다 커야 합니다.")
+            if (isinstance(price, bool) or not isinstance(price, (int, float))
+                    or not math.isfinite(price) or price <= 0 or int(price) != price):
+                raise InvalidOrderError("국내 지정가 가격은 양의 유한한 정수 원 단위여야 합니다.")
             ord_dvsn, unpr = "00", str(int(price))
         else:
             raise InvalidOrderError(f"지원하지 않는 주문 유형: {order_type}")
