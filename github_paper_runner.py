@@ -90,8 +90,12 @@ def private_audit(data, output):
     reports = data / 'reports'
     reports.mkdir(exist_ok=True)
     try:
-        result = subprocess.run([sys.executable, str(ROOT/'contest_audit.py'), '--db', str(data/'trades.db'),
-                                 '--output', str(reports/'latest-audit.json')],
+        command=[sys.executable, str(ROOT/'contest_audit.py'), '--db', str(data/'trades.db'),
+                 '--output', str(reports/'latest-audit.json')]
+        evidence=reports/'order-cost-evidence.json'
+        if evidence.is_file():
+            command += ['--cost-evidence',str(evidence)]
+        result = subprocess.run(command,
                                 stdout=output, stderr=subprocess.STDOUT, timeout=60)
         if result.returncode != 0:
             return False

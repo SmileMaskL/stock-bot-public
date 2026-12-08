@@ -7,6 +7,25 @@ import pytest
 NOW=datetime(2026,12,8,10,tzinfo=ZoneInfo('Asia/Seoul'))
 
 
+def test_missing_news_does_not_remove_watchlist_from_data_collection(tmp_path):
+    from types import SimpleNamespace
+    from test_bot import make_bot,FakeClient,uptrend_bars
+    bot,db,clock=make_bot(tmp_path,FakeClient(uptrend_bars()))
+    bot.cfg.raw['news_selection']={'enabled':True}
+    watched={}
+    bot.feed=SimpleNamespace(set_codes=lambda codes:watched.update(feed=codes))
+    bot.dart=SimpleNamespace(last_ok=None,set_codes=lambda codes:watched.update(dart=codes))
+    try:
+        assert bot._scan_codes('20250602')==[]
+        bot._update_subscriptions('20250602',{'holdings':[{'code':'SYNTH-HELD'}]})
+        assert watched['feed']==watched['dart']
+        assert watched['feed'][0]=='SYNTH-HELD'
+        assert set(bot.cfg.watchlist).issubset(watched['feed'])
+        assert bot._scan_codes('20250602')==[]
+        assert not bot.client.placed
+    finally: db.close()
+
+
 @pytest.mark.parametrize('value',[None,'',True,'NaN','Infinity','-1','bad'])
 def test_unknown_cost_is_not_zero(value):
     r=daily_costs({'thdt_tlex_amt':value})

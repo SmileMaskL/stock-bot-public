@@ -242,14 +242,19 @@ class TradingBot:
             return None
         return self.ai.consensus(trade_date)
 
-    def _scan_codes(self, trade_date: str) -> list[str]:
-        """감시 목록 + 두 AI 가 모두 추천한 오늘의 신규 후보."""
+    def _candidate_codes(self, trade_date: str) -> list[str]:
+        """수집 대상 목록. 매수 허용 여부와 분리하여 관측 공백을 막는다."""
         codes = list(self.cfg.watchlist)
         c = self._ai_consensus(trade_date)
         if c is not None:
             for cand in c.extra_candidates:
                 if cand["code"] not in codes:
                     codes.append(cand["code"])
+        return codes
+
+    def _scan_codes(self, trade_date: str) -> list[str]:
+        """관측 대상 중 현재 뉴스 품질·종목 선정 조건을 통과한 매수 후보."""
+        codes = self._candidate_codes(trade_date)
         if self.cfg.raw.get('news_selection',{}).get('enabled'):
             from news_selection import select_candidates
             now=self.clock()
@@ -337,11 +342,13 @@ class TradingBot:
     def _update_subscriptions(self, trade_date: str, balance: dict[str, Any]) -> None:
         """실시간 시세·공시 감시 대상: 보유 종목 우선 + 감시/AI 후보 종목."""
         holding = [h["code"] for h in balance["holdings"]]
-        codes = holding + [c for c in self._scan_codes(trade_date) if c not in holding]
+        codes = holding + [c for c in self._candidate_codes(trade_date) if c not in holding]
         if self.feed is not None:
             self.feed.set_codes(codes)
         if self.dart is not None:
             self.dart.set_codes(codes)
+        if self.cfg.raw.get('news_selection',{}).get('enabled'):
+            self._scan_codes(trade_date)  # Observe selection even while risk controls block entry.
         for code in [c for c in self._exit_watch if c not in holding]:
             self._exit_watch.pop(code, None)
 
@@ -1372,6 +1379,8 @@ def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> 
     if cfg.ai.get("accuracy_feedback", True):
         advisor.feedback_provider = bot.accuracy.feedback_text
         advisor.unreliable_provider = bot.accuracy.unreliable_providers
+    from runtime_evidence import record_runtime_evidence
+    record_runtime_evidence(bot, os.getenv('GITHUB_SHA','unknown'), now_kst())
     return bot
 
 

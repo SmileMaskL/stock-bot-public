@@ -9,6 +9,22 @@ from cryptography.fernet import Fernet, InvalidToken
 from github_paper_runner import pack_state, unpack_state, eligible, State
 
 
+@pytest.mark.parametrize('present',[False,True])
+def test_private_cost_evidence_is_passed_to_automatic_audit_only_when_available(tmp_path,monkeypatch,present):
+    import github_paper_runner as runner
+    from types import SimpleNamespace
+    reports=tmp_path/'reports';reports.mkdir()
+    evidence=reports/'order-cost-evidence.json'
+    if present: evidence.write_text('{"account_scope":"synthetic","orders":[]}')
+    def run(command,**kwargs):
+        assert ('--cost-evidence' in command)==present
+        if present: assert command[command.index('--cost-evidence')+1]==str(evidence)
+        (reports/'latest-audit.json').write_text(json.dumps({'live_readiness_observation':{}}))
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(runner.subprocess,'run',run)
+    assert runner.private_audit(tmp_path,None)
+
+
 def test_private_daily_readiness_is_preserved_for_day_over_day_comparison(tmp_path, monkeypatch):
     import github_paper_runner as runner
     from types import SimpleNamespace
