@@ -376,7 +376,9 @@ class TradeRecorder:
 
     def mark_order_sent(self, order_id: int, sent: datetime) -> None:
         """실제 전송 직전 시각으로 주문 시각 갱신 (토큰 발급 대기·재시도 후 전송돼도 응답 유실 대사 기준이 맞도록)."""
-        self._exec("UPDATE orders SET ts=? WHERE id=?", (sent.isoformat(timespec="seconds"), order_id))
+        cur = self._exec("UPDATE orders SET ts=? WHERE id=?", (sent.isoformat(timespec="seconds"), order_id))
+        if cur.rowcount != 1:
+            raise RuntimeError("Order intent missing; refusing unjournaled transmission")
 
     def set_order_number(self, order_id: int, odno: str, org_no: str) -> None:
         self._exec("UPDATE orders SET odno=?, org_no=?, updated_ts=? WHERE id=?",

@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from trade_insights import build_round_trips
 from review_schedule import review_schedule
+from readiness_blockers import assessment_requirements
 
 COHORT_START = '2026-12-08'
 
@@ -48,5 +49,6 @@ def readiness(executions, daily_reports, *, as_of=None, cohort_start=COHORT_STAR
             'Regular-session paper samples do not validate pre-market or after-market live performance.',
         ],
     }
+    result['assessment'] = assessment_requirements()
     result.update(review_schedule(result))
     return result

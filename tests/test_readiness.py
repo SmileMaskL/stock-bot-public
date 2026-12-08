@@ -24,6 +24,17 @@ def test_elapsed_time_and_full_sample_never_authorize_live():
     assert r['remaining_calendar_days_to_initial_review'] == 0
     assert r['unverified_gates'] and not r['live_authorized']
     assert r['confirmed_live_start_date'] is None
+    assert r['assessment']['overall_score_out_of_10'] is None
+    assert r['assessment']['implementation_completion_pct'] is None
+    assert all(row['status'] == 'not_verified' for row in r['assessment']['requirements'])
+
+
+def test_blocker_report_explains_acceptance_without_claiming_live_completion():
+    from readiness_blockers import blocker_lines, assessment_requirements
+    text = '\n'.join(blocker_lines())
+    for row in assessment_requirements()['requirements']:
+        assert row['reason'] in text and row['acceptance'] in text
+    assert '미측정' in text
 
 
 def test_future_cohort_has_zero_elapsed_progress():

@@ -769,8 +769,8 @@ class TradingBot:
                 return False
             try:
                 self.db.mark_order_sent(order_id, self.clock())
-            except Exception as exc:  # noqa: BLE001 - 기록 실패는 주문을 막지 않음 (의도 저장 시각으로 대사)
-                self.log.debug("주문 전송 시각 기록 실패: %s", exc)
+            except Exception as exc:  # noqa: BLE001 - 대사 근거를 저장하지 못하면 전송 금지
+                raise InvalidOrderError("주문 전송 시각 DB 기록 실패: 전송 차단") from exc
             return True
 
         try:
