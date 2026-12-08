@@ -1,0 +1,66 @@
+name: Independent paper health watch
+on:
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        type: boolean
+        description: Verify one health probe per segment without trading
+        default: false
+  workflow_run:
+    workflows: [Domestic paper validation]
+    types: [in_progress]
+    branches: [main]
+  schedule:
+    - cron: '57 23 * * 0-4'
+permissions:
+  contents: read
+  actions: read
+env:
+  VERIFY_ONLY: ${{ inputs.verify_only }}
+concurrency:
+  group: independent-paper-health-watch
+  cancel-in-progress: false
+jobs:
+  morning:
+    if: github.repository == 'SmileMaskL/stock-bot-public' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 215
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Poll private checkpoint without orders
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAPER_ENABLED: ${{ vars.PAPER_ENABLED }}
+          STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+          STATE_KNOWN_HOSTS: ${{ secrets.STATE_KNOWN_HOSTS }}
+        run: python github_watchdog_loop.py --until 12:05
+  afternoon:
+    needs: morning
+    if: success() && github.repository == 'SmileMaskL/stock-bot-public' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 265
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Poll private checkpoint without orders
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAPER_ENABLED: ${{ vars.PAPER_ENABLED }}
+          STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+          STATE_KNOWN_HOSTS: ${{ secrets.STATE_KNOWN_HOSTS }}
+        run: python github_watchdog_loop.py --until 16:20
