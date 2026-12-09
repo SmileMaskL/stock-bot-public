@@ -18,6 +18,8 @@ permissions:
 env:
   TZ: Asia/Seoul
   PAPER_CONTINUE_AFTER_CONTEST: ${{ vars.PAPER_CONTINUE_AFTER_CONTEST }}
+  PAPER_VALIDATION_ENABLED: ${{ vars.PAPER_VALIDATION_ENABLED }}
+  PAPER_VALIDATION_APPROVAL_ID: ${{ vars.PAPER_VALIDATION_APPROVAL_ID }}
 concurrency:
   group: domestic-paper-single-owner
   cancel-in-progress: false

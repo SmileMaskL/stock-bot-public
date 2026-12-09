@@ -125,12 +125,23 @@ class RiskManager:
         return float(state.get("start_equity") or equity)
 
     def is_kill_switch(self, trade_date: str) -> bool:
-        return bool(self.recorder.get_daily_state(trade_date).get("kill_switch"))
+        state = self.recorder.get_daily_state(trade_date)
+        window = getattr(self.capital, 'paper_window', None)
+        if window is not None:
+            if not window.protection_allows(trade_date):
+                return True
+            if state.get('kill_switch'):
+                return not window.overrides_original_halt(trade_date, state.get('kill_reason'))
+        return bool(state.get("kill_switch"))
 
     def check_daily_loss(self, trade_date: str, equity: float) -> bool:
         """한도 도달 시 Kill-Switch 를 DB 에 영구 기록하고 True 반환 (이미 발동된 경우도 True)."""
         if self.capital and self.capital.observe(trade_date,equity):
             return True
+        if getattr(self.capital, 'paper_window', None) is not None:
+            # The wrapper already checked the preserved historical reason and
+            # the separate approval-scoped loss budget; never clear daily_state.
+            return self.is_kill_switch(trade_date)
         state = self.recorder.get_daily_state(trade_date)
         if state.get("kill_switch"):
             return True

@@ -511,6 +511,69 @@ class KISClient:
             "trading_halt": str(o.get("temp_stop_yn", "N")).upper() == "Y",
         }
 
+    def get_paper_orderbook(self, code: str) -> dict[str, Any]:
+        """Read a bounded-age KRX paper quote, never substitute last trade price.
+
+        Official inquire_asking_price_exp_ccn: demo FHKST01010200, output1
+        askp1/bidp1/aspr_acpt_hour. The server supplies HHMMSS, not a trade
+        date: observed_at binds that time to this request's current KST day.
+        Session eligibility, tick size and order authorization remain caller
+        checks. This method only queries; it cannot enable or submit trading.
+        """
+        if self.mode != "virtual":
+            raise KISAPIError("PAPER_ONLY", "모의 전용 호가 조회입니다.")
+        if not isinstance(code, str) or re.fullmatch(r"[0-9]{6}", code) is None:
+            raise KISAPIError("BAD_PAPER_QUOTE", "모의 호가 종목코드 형식이 올바르지 않습니다.")
+
+        def clock_kst() -> datetime:
+            stamp = self._clock()
+            if not isinstance(stamp, datetime) or stamp.tzinfo is None or stamp.utcoffset() is None:
+                raise KISAPIError("BAD_PAPER_QUOTE", "시간대가 확인되는 모의 호가 조회 시각이 필요합니다.")
+            return stamp.astimezone(KST)
+
+        def quote_price(value: Any) -> Decimal:
+            if type(value) not in (str, int, float):
+                raise ValueError("Invalid quote price")
+            text = str(value).strip()
+            if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text) is None:
+                raise ValueError("Invalid quote price")
+            exact = Decimal(text)
+            numeric = float(exact)
+            if not exact.is_finite() or exact <= 0 or not math.isfinite(numeric) or numeric <= 0:
+                raise ValueError("Invalid quote price")
+            return exact
+
+        started_monotonic = time.monotonic()
+        started = clock_kst()
+        data, _ = self.request("GET", "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn",
+                               "FHKST01010200", params={"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
+        received = clock_kst()
+        elapsed = time.monotonic() - started_monotonic
+        wall_elapsed = received.timestamp() - started.timestamp()
+        if (not math.isfinite(elapsed) or not 0 <= elapsed <= 5
+                or not 0 <= wall_elapsed <= 5 or started.date() != received.date()):
+            raise KISAPIError("STALE_PAPER_QUOTE", "모의 호가 조회의 5초 유효 시간을 확인하지 못했습니다.")
+        try:
+            quote = data.get("output1") if isinstance(data, dict) else None
+            if not isinstance(quote, dict):
+                raise ValueError("Missing order book")
+            bid, ask = quote_price(quote.get("bidp1")), quote_price(quote.get("askp1"))
+            server_time = quote.get("aspr_acpt_hour")
+            if not isinstance(server_time, str) or re.fullmatch(r"[0-9]{6}", server_time) is None:
+                raise ValueError("Missing server quote time")
+            observed = received.replace(hour=int(server_time[:2]), minute=int(server_time[2:4]),
+                                        second=int(server_time[4:]), microsecond=0)
+            if bid > ask or ask - bid > bid * Decimal("0.002"):
+                raise ValueError("Invalid or wide order book")
+        except (ValueError, InvalidOperation, OverflowError):
+            raise KISAPIError("BAD_PAPER_QUOTE", "서버 시각 또는 매수·매도 호가를 검증하지 못했습니다.") from None
+        age = received.timestamp() - observed.timestamp()
+        if not 0 <= age <= 5:
+            raise KISAPIError("STALE_PAPER_QUOTE", "서버 호가 시각이 미래이거나 5초를 초과했습니다.")
+        return {"code": code, "bid": float(bid), "ask": float(ask),
+                "observed_at": observed.isoformat(), "received_at": received.isoformat(),
+                "market": "KRX", "supported": True}
+
     def get_ws_approval_key(self) -> str:
         """실시간(웹소켓) 접속키 발급. 시세 수신 전용 (주문과 무관). 키는 로그에 남기지 않는다."""
         self.throttle.wait()

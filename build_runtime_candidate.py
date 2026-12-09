@@ -11,7 +11,7 @@ import argparse
 ROOT = Path(__file__).resolve().parent
 EXCLUDED = {'backtest', 'order_cli', 'github_paper_runner', 'github_watchdog',
             'fill_alerts', 'server_runner', 'build_runtime_candidate', 'session_rehearsal',
-            'rehearsal_recovery'}
+            'rehearsal_recovery', 'paper_validation', 'paper_validation_runtime'}
 
 
 class RuntimeOnly(ast.NodeTransformer):
@@ -24,6 +24,15 @@ class RuntimeOnly(ast.NodeTransformer):
     def visit_FunctionDef(self, node):
         if node.name in {'run_order_test', 'run_ai_test'}:
             return None
+        if node.name == '_configure_paper_validation':
+            # Keep the call as an explicit rejection boundary. The packaged
+            # runtime must not silently ignore a requested paper experiment.
+            node.body = ast.parse('''
+if cfg.risk.get('paper_validation', {}).get('enabled', False):
+    raise ConfigError('Paper validation experiments excluded from runtime candidate')
+return None
+''').body
+            return node
         return self.generic_visit(node)
 
     def visit_Expr(self, node):
@@ -79,7 +88,7 @@ def build(destination, root=ROOT):
         'NOT APPROVED FOR LIVE TRADING. No credentials, config, ledger or experiments included.\n'
         'Requires separate acceptance testing, live configuration and explicit activation.\n'
         'Risk limits, reconciliation and duplicate prevention remain in runtime.\n').encode()
-    manifest = {'live_approved':False, 'experimental_entrypoints_removed':['--test-order','--ai-test'],
+    manifest = {'live_approved':False, 'experimental_entrypoints_removed':['--test-order','--ai-test','paper_validation_window'],
                 'files':{p:hashlib.sha256(v).hexdigest() for p,v in payload.items()}}
     payload['manifest.json'] = json.dumps(manifest,indent=2).encode()
     destination=Path(destination)

@@ -242,10 +242,25 @@ class TradingBot:
     def run_once(self, now: datetime) -> bool:
         """한 사이클 실행. 장중이면 True, 대기 모드면 False. 장중에는 매매일지를 주기적으로 갱신."""
         self._require_reconciliation_state()
-        active = self._run_cycle(now)
+        try:
+            active = self._run_cycle(now)
+        except Exception as exc:
+            self._paper_state_failure(exc)
+            raise
         if active and self.doc is not None:
             self.doc.maybe_render(now.strftime("%Y%m%d"))
         return active
+
+    def _paper_state_failure(self, error, *, force=False):
+        self._require_reconciliation_state()
+        if isinstance(error, ReconciliationStatePersistenceError):
+            self._fatal_reconciliation_error = error
+            raise error
+        if (force and getattr(self.risk.capital, 'paper_window', None) is not None
+                or isinstance(error, getattr(self.risk.capital, 'storage_error_types', ()))):
+            fatal = ReconciliationStatePersistenceError('모의 승인구간 안전 기록 실패 → 중단·대사 필요')
+            self._fatal_reconciliation_error = fatal
+            raise fatal from error
 
     # ==================================================================
     # AI 뉴스 분석 (백그라운드) 연동
@@ -294,6 +309,7 @@ class TradingBot:
                             'as_of':now.isoformat(),'macro_pause':pause})
                 return [r['code'] for r in selection['candidates']]
             except Exception as exc:
+                self._paper_state_failure(exc)
                 self._handle_error('news_selection',exc)
                 return []
         return codes
@@ -504,6 +520,11 @@ class TradingBot:
             # 보유 수량은 증권사 잔고 기준으로 동기화 (미체결 주문이 있으면 잔고 반영 지연 가능 → 체결 기록 기준 유지)
             if code not in pending:
                 self.db.set_position_qty(code, int(h["qty"]))
+        if getattr(self.risk.capital, 'paper_window', None) is not None:
+            healthy = (self._reconcile_ok and not self._unsynced and not self._identity_blocked_orders
+                       and self._fatal_reconciliation_error is None
+                       and self.feed is not None and self.feed.connected)
+            self.risk.capital.observe_snapshot(trade_date, bal, reconciled=healthy, now=self.clock())
         return bal
 
     def _stale(self, state: dict[str, Any], seconds: float) -> bool:
@@ -965,6 +986,13 @@ class TradingBot:
                *, limit_price: float | None = None) -> str:
         if self._fatal_reconciliation_error is not None:
             return SKIPPED
+        paper_window = getattr(self.risk.capital, 'paper_window', None)
+        if paper_window is not None and (self.cfg.is_real or getattr(self.client, 'mode', None) != 'virtual'):
+            return SKIPPED
+        if paper_window is not None and side == 'BUY' and limit_price is None:
+            return SKIPPED
+        if paper_window is not None and reason == TEST_ORDER:
+            return SKIPPED
         if self.cfg.is_real and reason == TEST_ORDER:
             self.log.error("실전 모드 시험 주문 차단")
             return SKIPPED
@@ -975,6 +1003,20 @@ class TradingBot:
         if not self.risk.is_market_open(now):
             self.log.warning("장 운영시간이 아니므로 주문하지 않음: %s %s", side, code)
             return SKIPPED
+        paper_quote = None
+        if paper_window is not None and side == 'BUY':
+            # Fetch before entering KIS.request's throttled POST boundary. GET
+            # requests inside its guard would consume the rate slot and then
+            # send POST immediately after a quote, bypassing request spacing.
+            try:
+                balance = self._sync_balance(trade_date)
+                if self.risk.check_daily_loss(trade_date, balance['total_equity']):
+                    return SKIPPED
+                paper_quote = deepcopy(self.client.get_paper_orderbook(code))
+            except Exception as exc:
+                self._paper_state_failure(exc)
+                self._handle_error('paper_validation_preflight', exc)
+                return SKIPPED
         if side == "BUY" and (not self._running or not is_entry_time(now, self.params)
                               or self.risk.is_kill_switch(trade_date)
                               or (self.market_news is not None and self.market_news.pause_reason(now))
@@ -1006,6 +1048,8 @@ class TradingBot:
                 self.log.info('신규 진입 자본 위험 예산 초과')
                 return SKIPPED
             reason += ' / capital_guard_v1 (unverified cost assumptions)'
+            if paper_window is not None:
+                reason += ' / paper_validation_window'
         order_type = 'LIMIT' if limit_price is not None else 'MARKET'
         if side == "BUY" and not self.risk.lock.acquire(code, "BUY"):
             self.log.info("주문 잠금 중 → 중복 매수 차단: %s", code)
@@ -1038,6 +1082,7 @@ class TradingBot:
             try:
                 allowed_to_send = check()
             except Exception as exc:
+                self._paper_state_failure(exc)
                 if current_order_time() is None:
                     return False
                 if news_observation is not None:
@@ -1063,22 +1108,62 @@ class TradingBot:
             if sent_at is None:
                 return False
             try:
-                if news_observation is not None:
+                if paper_window is not None and side == 'BUY':
+                    # Reserve the whole intent and dispatch/news evidence in one
+                    # committed transaction. An outer uncommitted caller cannot send.
+                    if self.db._conn.in_transaction:
+                        raise ValueError('Uncommitted outer paper validation transaction')
+                    def reserve_paper_intent():
+                        if not paper_window.reserve(order_id, code, qty, limit_price, trade_date,
+                                                    paper_quote, sent_at):
+                            raise ValueError('Paper validation reservation rejected')
+                        return True
+                    if news_observation is not None:
+                        self.db.record_order_news_guard(order_id, sent_at, news_observation,
+                                                        before_journal=reserve_paper_intent)
+                    else:
+                        with self.db.transaction():
+                            reserve_paper_intent()
+                            self.db.mark_order_sent(order_id, sent_at)
+                    if self.db._conn.in_transaction:
+                        raise ValueError('Paper validation reservation not committed')
+                elif news_observation is not None:
                     self.db.record_order_news_guard(order_id, sent_at, news_observation)
                 else:
                     self.db.mark_order_sent(order_id, sent_at)
             except Exception as exc:  # noqa: BLE001 - 대사 근거를 저장하지 못하면 전송 금지
+                self._paper_state_failure(exc)
+                if paper_window is not None and not isinstance(exc, self.risk.capital.validation_error_types):
+                    self._paper_state_failure(exc, force=True)
+                if paper_window is not None and prior_dispatch_intent:
+                    raise OrderUncertainError('PAPER_WINDOW_JOURNAL', 'Prior paper dispatch requires reconciliation') from exc
                 if current_order_time() is None:
                     return False
                 raise InvalidOrderError("주문 전송 시각/검사 근거 DB 기록 실패: 전송 차단") from exc
             if current_order_time() is None:
                 return False
+            if paper_window is not None and side == 'BUY':
+                final_time = current_order_time()
+                try:
+                    quoted = datetime.fromisoformat(paper_quote['observed_at'])
+                    fresh = quoted.tzinfo is not None and 0 <= (final_time-quoted).total_seconds() <= 5
+                    allowed, _ = paper_window.entry_allowed(trade_date, exclude_order_id=order_id, now=final_time)
+                    if (not fresh or not allowed or self.cfg.mode != 'virtual'
+                            or getattr(self.client, 'mode', None) != 'virtual'):
+                        if prior_dispatch_intent:
+                            raise OrderUncertainError('PAPER_WINDOW_EXPIRED', 'Prior paper dispatch requires reconciliation')
+                        return False
+                except (TypeError, ValueError, KeyError):
+                    if prior_dispatch_intent:
+                        raise OrderUncertainError('PAPER_WINDOW_QUOTE', 'Prior paper dispatch requires reconciliation')
+                    return False
             prior_dispatch_intent = True
             return True
 
         def record_uncertain(exc: Exception) -> str:
             # PENDING_SUBMIT remains recoverable if storage is still unavailable.
             # Never release the lock or retry the broker request on a journal error.
+            self._paper_state_failure(exc)
             try:
                 self.db.update_order(order_id, status="UNCERTAIN", message=f"{type(exc).__name__}: {exc}"[:200])
             except Exception as storage_exc:
@@ -1089,6 +1174,8 @@ class TradingBot:
         try:
             kwargs = {'price':limit_price} if limit_price is not None else {}
             res = self.client.place_order(code, side, qty, order_type=order_type, guard=guard, **kwargs)
+        except ReconciliationStatePersistenceError:
+            raise
         except OrderUncertainError as exc:
             return record_uncertain(exc)
         except (KISAPIError, InvalidOrderError) as exc:
@@ -1100,6 +1187,7 @@ class TradingBot:
             self._handle_error("place_order", exc, extra=f"{side} {code} {qty}주")
             return REJECTED
         except Exception as exc:  # noqa: BLE001 - 예상 못한 오류: 접수 여부 불확실 → 잠금 유지, 다른 종목 청산은 계속
+            self._paper_state_failure(exc)
             return record_uncertain(exc)
         try:
             with self.db.transaction():
@@ -1557,6 +1645,8 @@ class TradingBot:
                 self.log.info("매매일지 마감 확정본 저장: %s", out)
 
     def _handle_error(self, source: str, exc: BaseException, extra: str = "") -> None:
+        self._require_reconciliation_state()
+        self._paper_state_failure(exc)
         msg = f"{source}: {type(exc).__name__}: {exc}" + (f" ({extra})" if extra else "")
         self.log.error(msg, exc_info=not isinstance(exc, (KISAPIError, InvalidOrderError)))
         try:
@@ -1568,6 +1658,14 @@ class TradingBot:
         if now - self._last_error.get(key, -1e9) > 300:  # 같은 에러 알림은 5분에 1번
             self._last_error[key] = now
             self.notifier.error(msg)
+
+
+def _configure_paper_validation(cfg, risk, recorder, fingerprint, clock):
+    # The live deployment candidate replaces this helper with a rejection stub.
+    if cfg.risk.get('paper_validation', {}).get('enabled') is not True:
+        return
+    from paper_validation_runtime import configure
+    configure(cfg, risk, recorder, fingerprint, clock)
 
 
 def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> TradingBot | None:
@@ -1594,6 +1692,11 @@ def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> 
                         on_event=lambda td: doc.maybe_render(td, force=True))
     client = build_client(cfg, secrets)
     risk = RiskManager(cfg.risk, cfg.market, recorder, cfg.strategy)
+    try:
+        _configure_paper_validation(cfg, risk, recorder, fingerprint, now_kst)
+    except Exception:
+        recorder.close()
+        raise
     holder: dict[str, TradingBot] = {}
     advisor = build_advisor(cfg.ai, secrets.anthropic_key, secrets.openai_key, recorder,
                             on_update=lambda c: holder["bot"].on_ai_update(c) if "bot" in holder else None)

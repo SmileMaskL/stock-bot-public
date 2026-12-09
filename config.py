@@ -275,6 +275,12 @@ def validate_config(raw: dict[str, Any]) -> None:
             raise ConfigError(f"domains.{m}: {exc}") from exc
 
     s, r, api, mk, lp, bt = (raw[k] for k in ("strategy", "risk", "api", "market", "loop", "backtest"))
+    paper = r.get('paper_validation', {'enabled': False})
+    if (not isinstance(paper, dict) or set(paper) != {'enabled'}
+            or type(paper.get('enabled')) is not bool):
+        raise ConfigError('risk.paper_validation requires only a boolean enabled flag')
+    if paper['enabled'] and mode != 'virtual':
+        raise ConfigError('Paper validation cannot be enabled in live mode')
     # 전략
     ma_s = _num(s, "ma_short", "strategy.ma_short", 1, 250, integer=True)
     ma_l = _num(s, "ma_long", "strategy.ma_long", 2, 250, integer=True)

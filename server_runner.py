@@ -21,6 +21,9 @@ def prepare_config(source: Path, data_dir: Path) -> Path:
     raw['news_selection']={'enabled':True}
     raw['free_news'] = {'enabled': True, 'require_fresh': True}
     raw['strategy']['bounded_entry_orders'] = True
+    # Absent by default. This switch alone never authorizes an exception:
+    # a private approval pinned to account, source, config and dates is required.
+    raw['risk']['paper_validation'] = {'enabled': os.getenv('PAPER_VALIDATION_ENABLED') == 'true'}
     # User's 0.5% goals; 0.15 percentage-point reserve is a planning margin,
     # never a guaranteed cap. Rates below are conservative assumptions, not a tariff.
     raw['risk'].update(daily_loss_limit_pct=0.5,max_positions=2,max_position_pct=5.0,fee_buffer_pct=0.6)

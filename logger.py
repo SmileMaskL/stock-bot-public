@@ -383,12 +383,17 @@ class TradeRecorder:
         if cur.rowcount != 1:
             raise RuntimeError("Order intent missing; refusing unjournaled transmission")
 
-    def record_order_news_guard(self, order_id: int, sent: datetime, observation: dict[str, Any]) -> None:
+    def record_order_news_guard(self, order_id: int, sent: datetime, observation: dict[str, Any],
+                                *, before_journal=None) -> None:
         """Commit one final-guard observation and send time BEFORE transport.
 
         Append-only metadata retains each safe retry's actual decision inputs.
         A guard pass is transmission intent, never proof of broker acceptance.
+        A local reservation callback joins this owned transaction, so both
+        records commit together before transport. It must not commit itself.
         """
+        if before_journal is not None and not callable(before_journal):
+            raise ValueError('Invalid pre-journal reservation callback')
         if (type(order_id) is not int or order_id <= 0 or not isinstance(sent, datetime)
                 or sent.tzinfo is None or not isinstance(observation, dict)
                 or type(observation.get('schema')) is not int or observation['schema'] != 1):
@@ -413,6 +418,11 @@ class TradeRecorder:
                         or rows[0]['trade_date'] != observation.get('trade_date')
                         or rows[0]['code'] != observation.get('code')):
                     raise RuntimeError('Final news observation does not match the pending order')
+                if before_journal is not None:
+                    if before_journal() is not True:
+                        raise RuntimeError('Pre-journal reservation was not accepted')
+                    if not self._conn.in_transaction:
+                        raise RuntimeError('Pre-journal reservation ended the owned transaction')
                 prefix = f'{self.ORDER_NEWS_GUARD_PREFIX}{order_id}:'
                 keys = [row['key'] for row in self._query('SELECT key FROM meta WHERE key GLOB ?', (prefix + '*',))]
                 attempt = len(keys) + 1
