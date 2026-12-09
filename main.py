@@ -344,6 +344,7 @@ class TradingBot:
 
         if self.risk.check_daily_loss(trade_date, balance["total_equity"]):
             self._liquidate_all(trade_date, balance, reason="KILL_SWITCH")
+            self._heartbeat(now, trade_date, balance, False, risk_halt=True)
             return True
 
         self._manage_positions(now, trade_date, balance)
@@ -409,7 +410,8 @@ class TradingBot:
             # 반복 실패(상장폐지 종목 등) → 이 구간은 종료, 미완료 날짜는 다음 구간/다음 날 다시 시도
         self._graded_for.add(key)        # 전부 성공한 뒤에만 완료 표시
 
-    def _heartbeat(self, now: datetime, trade_date: str, balance: dict[str, Any], entry_open: bool) -> None:
+    def _heartbeat(self, now: datetime, trade_date: str, balance: dict[str, Any], entry_open: bool,
+                   *, risk_halt: bool = False) -> None:
         """5분마다 '정상 동작 중' 상태 요약 한 줄 (화면 + 로그)."""
         mono = _time.monotonic()
         if mono - self._last_heartbeat < self.HEARTBEAT_SEC:
@@ -424,7 +426,8 @@ class TradingBot:
         if start:
             diff = balance["total_equity"] - float(start)
             pnl = f" · 당일손익 {diff:+,.0f}원({diff / float(start) * 100:+.2f}%)"
-        phase = "매수 탐색 중" if entry_open else ("청산 감시 중" if balance["holdings"] else "신규 진입 시간 아님")
+        phase = ("손실 보호 중 · 신규 매수 차단 · 청산 감시 중" if risk_halt else
+                 ("매수 탐색 중" if entry_open else ("청산 감시 중" if balance["holdings"] else "신규 진입 시간 아님")))
         retries = getattr(self.client, "transient_retries", 0)
         kinds = getattr(self.client, "retry_kinds", {}) or {}
         detail = f"({', '.join(f'{k} {v}' for k, v in kinds.items())})" if kinds else ""

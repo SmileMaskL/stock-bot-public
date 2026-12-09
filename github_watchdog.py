@@ -1,6 +1,7 @@
 """Read-only monitoring. Public output is limited to fixed incident codes."""
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -12,6 +13,7 @@ from github_paper_runner import git, unpack_state, PUBLIC_REPO, STATE_REPO
 
 KST=ZoneInfo('Asia/Seoul')
 BAD={'failure','cancelled','timed_out','action_required','startup_failure','stale'}
+STARTUP_HEARTBEAT_GRACE_SECONDS=420  # first five-minute snapshot plus bounded setup allowance
 
 
 def queue_snapshot_fills(db_path,key,base,*,active,now=None):
@@ -47,8 +49,49 @@ def api(path):
     with urlopen(request,timeout=30) as response:
         return json.load(response)
 
+def active_job_started_at(meta, run):
+    """Read immutable start evidence for this exact run attempt and segment."""
+    reference=meta.get('active_run')
+    if not isinstance(reference,str) or not re.fullmatch(r'[1-9]\d*:[1-9]\d*',reference):
+        return None
+    run_id,attempt=map(int,reference.split(':'))
+    name={'am':'morning','pm':'afternoon'}.get(meta.get('active_segment'))
+    if (not name or not isinstance(run,dict) or type(run.get('id')) is not int
+            or run['id']!=run_id or type(run.get('run_attempt')) is not int
+            or run['run_attempt']!=attempt or run.get('status')!='in_progress'
+            or not isinstance(meta.get('session_source_commit'),str)
+            or not meta['session_source_commit']
+            or run.get('head_sha')!=meta['session_source_commit']):
+        return None
+    try:
+        result=api(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100')
+        jobs=result.get('jobs')
+        if not isinstance(jobs,list) or type(result.get('total_count')) is not int or result['total_count']!=len(jobs):
+            return None
+        matches=[job for job in jobs if isinstance(job,dict) and job.get('name')==name]
+        if len(matches)!=1:
+            return None
+        job=matches[0]
+        if (job.get('run_id')!=run_id or job.get('status')!='in_progress'
+                or job.get('head_sha')!=run['head_sha']):
+            return None
+        start=datetime.fromisoformat(job['started_at'])
+        return start if start.tzinfo is not None else None
+    except Exception:
+        # Missing or unverifiable metadata never grants a heartbeat exemption.
+        return None
+
+
+def startup_heartbeat_grace(now, checkpoint_at, heartbeat_at, active_status, started_at):
+    if active_status!='in_progress' or not isinstance(started_at,datetime) or started_at.tzinfo is None:
+        return False
+    return (0<=(now-started_at).total_seconds()<=STARTUP_HEARTBEAT_GRACE_SECONDS
+            and started_at<=checkpoint_at<=now
+            and (heartbeat_at is None or heartbeat_at<started_at))
+
+
 def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=0, uncertain_orders=0,
-           heartbeat_close=time(15,20), unsettled_orders=0):
+           heartbeat_close=time(15,20), unsettled_orders=0, active_started_at=None):
     """Pure monitoring rules. No lease release, order, restart or account change."""
     if meta.get('owner')!='github': return ['host_ownership_review']
     if meta.get('fill_alert_queue_ok') is False: return ['private_fill_alert_queue_failed']
@@ -63,7 +106,11 @@ def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=
         # market close; checkpoints still prove the wrapper remains alive.
         if time(9,10)<=now.time().replace(tzinfo=None)<heartbeat_close:
             if heartbeat_at is None or (now-heartbeat_at).total_seconds()>900:
-                issues.append('trading_heartbeat_stale')
+                # The ownership-only checkpoint precedes the child's first
+                # five-minute snapshot. Bound this grace to the verified job
+                # start, never to a checkpoint that keeps refreshing forever.
+                if not startup_heartbeat_grace(now,checkpoint_at,heartbeat_at,active_status,active_started_at):
+                    issues.append('trading_heartbeat_stale')
         if recent_errors: issues.append('private_runtime_errors_detected')
         if uncertain_orders: issues.append('uncertain_orders_require_review')
         return issues
@@ -95,10 +142,12 @@ def inspect_private(now, heartbeat_close=time(15,20)):
     meta=json.loads((state/'control.json').read_text())
     checkpoint_at=datetime.fromisoformat(git(state,'show','-s','--format=%cI','HEAD').decode().strip())
     status=None
+    run=None
     if meta.get('active_run'):
         run_id=str(meta['active_run']).split(':')[0]
         if not run_id.isdigit(): raise RuntimeError('Invalid session reference')
-        status=api('actions/runs/'+run_id)['status']
+        run=api('actions/runs/'+run_id)
+        status=run['status']
     data=base/'data'
     unpack_state((state/'ledger.enc').read_bytes(),data,os.environ['STATE_ENCRYPTION_KEY'])
     # Backup delivery for the currently running older runner and missed final notifications.
@@ -125,7 +174,13 @@ def inspect_private(now, heartbeat_close=time(15,20)):
             if now-timedelta(minutes=20)<=dt<=now: errors+=1
         uncertain=db.execute("SELECT count(*) FROM orders WHERE status='UNCERTAIN'").fetchone()[0]
         unsettled=db.execute("SELECT count(*) FROM orders WHERE status IN ('PENDING_SUBMIT','UNCERTAIN','SUBMITTED','PARTIAL')").fetchone()[0]
-    return assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain,heartbeat_close,unsettled)
+    started_at=None
+    if (meta.get('dirty') and status=='in_progress'
+            and time(9,10)<=now.time().replace(tzinfo=None)<heartbeat_close
+            and (heartbeat is None or (now-heartbeat).total_seconds()>900)):
+        started_at=active_job_started_at(meta,run)
+    return assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain,heartbeat_close,unsettled,
+                  active_started_at=started_at)
 
 def main():
     try:
