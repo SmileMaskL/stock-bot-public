@@ -1,5 +1,7 @@
 """Synthetic restart observations must not authorize session entry or exits."""
 from datetime import datetime
+import json
+import sqlite3
 
 import pytest
 
@@ -103,3 +105,27 @@ def test_partial_restart_then_verified_flat_transition_preserves_replay_semantic
     assert completed["blockers"] == []
     assert completed["actions"] == [{"kind": "entry_evaluation_only", "venue": "NXT"}]
     assert completed["order_submission_enabled"] is False
+
+
+def test_missing_partial_fill_checkpoint_cannot_fabricate_flat_session_handoff(tmp_path):
+    path = tmp_path/'synthetic.db'
+    create(path, {'SYNTH': 2}, dict(code='SYNTH', side='SELL', qty=2, filled_qty=0))
+    held, order = apply(path, 1)
+    assert held == {'SYNTH': 1}
+    del order['filled_qty']
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE rehearsal_state SET order_json=? WHERE id=1', (json.dumps(order),))
+    before = path.read_bytes()
+
+    # A repeat of cumulative=1 must not remove the final held share and then
+    # report that the account is flat enough to enter another session.
+    with pytest.raises(ValueError, match='Invalid persisted quantity'):
+        apply(path, 1)
+    assert path.read_bytes() == before
+    restored, _ = snapshot(path)
+    result = evaluate_restored(restored, hour=16, minute=1, previous_session='krx_regular')
+    assert result['retained_holdings'] == {'SYNTH': 1}
+    assert 'carry_exposure_requires_review' in result['blockers']
+    assert result['actions'] == []
+    assert result['order_submission_enabled'] is False
+    assert result['rehearsal_only'] is True

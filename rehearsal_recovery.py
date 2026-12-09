@@ -19,11 +19,22 @@ def create(path, holdings, order):
                    (MARKER,json.dumps(holdings),json.dumps(order)))
 
 
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            # A last-key-wins parser could erase exposure or forget a fill.
+            raise ValueError('Ambiguous synthetic recovery JSON')
+        result[key] = value
+    return result
+
+
 def read(db):
     row = db.execute('SELECT marker,holdings,order_json FROM rehearsal_state WHERE id=1').fetchone()
     if not row or row[0] != MARKER:
         raise ValueError('Not a synthetic rehearsal ledger')
-    return json.loads(row[1]),json.loads(row[2])
+    return (json.loads(row[1], object_pairs_hook=_unique_json_object),
+            json.loads(row[2], object_pairs_hook=_unique_json_object))
 
 
 def snapshot(path):

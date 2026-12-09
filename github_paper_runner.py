@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -58,25 +59,68 @@ def pack_state(data: Path, key: str) -> bytes:
         return Fernet(key.encode()).encrypt(out.getvalue())
 
 def unpack_state(payload: bytes, data: Path, key: str):
+    """Validate an isolated restore before promoting it into an empty directory.
+
+    Existing data is never merged or overwritten; a missing ledger cannot be
+    satisfied by a leftover file from another checkpoint.
+    """
+    data = Path(data)
+    def require_empty_destination():
+        if data.is_symlink() or data.is_junction():
+            raise RuntimeError('Invalid private restore destination')
+        if data.exists() and (not data.is_dir() or any(data.iterdir())):
+            raise RuntimeError('Private restore destination must be empty')
+
+    require_empty_destination()
     raw = Fernet(key.encode()).decrypt(payload)
     if len(raw) > MAX_BYTES:
         raise RuntimeError('Private state size limit')
-    data.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        if sum(i.file_size for i in z.infolist()) > MAX_BYTES:
+        items = z.infolist()
+        if sum(i.file_size for i in items) > MAX_BYTES:
             raise RuntimeError('Expanded state size limit')
-        for item in z.infolist():
-            p = Path(item.filename)
-            if p.is_absolute() or '..' in p.parts or '\\' in item.filename:
+        names = set()
+        for item in items:
+            parts = item.filename.split('/')
+            # ZipFile.extract applies platform-specific filename rewriting.
+            # Refuse names that can alias another file on Windows as well as
+            # on Linux; recovery evidence must have one portable identity.
+            reserved = {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'}
+            reserved.update(prefix+digit for prefix in ('COM', 'LPT') for digit in '123456789¹²³')
+            if (any(part in ('', '.', '..') or part.endswith(('.', ' '))
+                    or any(char in '<>:"|?*' or ord(char)<32 for char in part)
+                    or part.split('.')[0].upper() in reserved for part in parts)
+                    or item.filename != item.orig_filename or chr(92) in item.filename or item.is_dir()
+                    or stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)):
                 raise RuntimeError('Invalid private state path')
-            if item.filename not in ('trades.db', 'token_cache.json') and p.parts[0] not in ('logs', 'reports', 'journal'):
+            if (item.filename not in ('trades.db', 'token_cache.json')
+                    and not (len(parts) > 1 and parts[0] in ('logs', 'reports', 'journal'))):
                 raise RuntimeError('Unexpected private state file')
-            z.extract(item, data)
-    if not (data/'trades.db').is_file():
-        raise RuntimeError('Missing private ledger')
-    with closing(sqlite3.connect((data/'trades.db').resolve().as_uri()+'?mode=ro', uri=True)) as db:
-        if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-            raise RuntimeError('Ledger integrity failure')
+            canonical = item.filename.casefold()
+            if canonical in names:
+                raise RuntimeError('Duplicate private state path')
+            names.add(canonical)
+        if 'trades.db' not in names:
+            raise RuntimeError('Missing private ledger')
+        if any('/'.join(name.split('/')[:i]) in names
+               for name in names for i in range(1, len(name.split('/')))):
+            raise RuntimeError('Conflicting private state paths')
+        data.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='verified-restore-', dir=data.parent) as tmp:
+            staged = Path(tmp)/'data'
+            staged.mkdir()
+            for item in items:
+                z.extract(item, staged)
+            with (staged/'trades.db').open('rb') as ledger:
+                if ledger.read(16) != b'SQLite format 3\x00':
+                    raise RuntimeError('Invalid private ledger header')
+            with closing(sqlite3.connect((staged/'trades.db').resolve().as_uri()+'?mode=ro', uri=True)) as db:
+                if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                    raise RuntimeError('Ledger integrity failure')
+            require_empty_destination()
+            if data.exists():
+                data.rmdir()  # Only the already verified empty directory.
+            staged.replace(data)
 
 def eligible(meta, run_id, segment, now, *, continue_after_contest=False):
     if meta.get('schema') != 1 or meta.get('owner') != 'github':

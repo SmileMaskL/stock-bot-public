@@ -56,7 +56,18 @@ def test_restart_partial_fill_replay_is_idempotent():
 @pytest.mark.parametrize('qty',[-1,4,True,1.5])
 def test_invalid_fill_cannot_erase_exposure(qty):
     with pytest.raises(ValueError):
-        apply_cumulative_fill({'SYNTH':3},dict(code='SYNTH',side='SELL',qty=3),qty)
+        apply_cumulative_fill({'SYNTH':3},dict(code='SYNTH',side='SELL',qty=3,filled_qty=0),qty)
+
+
+@pytest.mark.parametrize('missing', ['filled_qty', 'qty', 'side'])
+def test_incomplete_restored_order_is_not_treated_as_an_unfilled_new_order(missing):
+    order = dict(code='SYNTH', side='SELL', qty=3, filled_qty=1)
+    del order[missing]
+    holdings = {'SYNTH': 2}
+    original_order = dict(order)
+    with pytest.raises(ValueError):
+        apply_cumulative_fill(holdings, order, 1)
+    assert holdings == {'SYNTH': 2} and order == original_order
 
 
 @pytest.mark.parametrize('pending', [None, False, 0, {}, ''])

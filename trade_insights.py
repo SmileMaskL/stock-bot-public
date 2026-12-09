@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+import math
 from typing import Any
 
 from logger import get_logger
@@ -68,26 +69,52 @@ def episode_entry_kind(kinds: list[str] | set[str]) -> str | None:
     return next(iter(unique)) if len(unique) == 1 else 'MIXED_STRATEGY'
 
 
+def finite_number(value: Any) -> bool:
+    """Ledger numbers cannot be booleans, numeric strings or non-finite values."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def validate_cost_pct(cost_pct: float) -> None:
+    if not finite_number(cost_pct) or cost_pct < 0:
+        raise ValueError('Invalid estimated cost assumption')
+
+
+def execution_amounts(row: dict[str, Any]) -> tuple[int, float, float]:
+    """Fail explicitly; skipping a corrupt partial fill can invent a flat trade."""
+    qty, price = row.get('qty'), row.get('price')
+    if type(qty) is not int or qty <= 0:
+        raise ValueError('Invalid execution quantity')
+    if not finite_number(price) or price <= 0:
+        raise ValueError('Invalid execution price')
+    try:
+        notional = qty * price
+    except OverflowError as exc:
+        raise ValueError('Invalid execution notional') from exc
+    if not finite_number(notional):
+        raise ValueError('Invalid execution notional')
+    return qty, float(price), float(notional)
+
+
 def build_round_trips(executions: list[dict[str, Any]], cost_pct: float = 0.0) -> list[RoundTrip]:
     """체결 기록(시간순) → 종목별 왕복 매매(진입~전량 청산) 목록.
     cost_pct: 매도 금액 대비 수수료+세금 추정(%)을 손익에서 차감 (실제보다 낙관적으로 학습하지 않도록)."""
+    validate_cost_pct(cost_pct)
     open_: dict[str, dict[str, Any]] = {}
     trips: list[RoundTrip] = []
     for e in executions:
         code, side = e.get("code"), e.get("side")
-        try:
-            qty = int(e.get("qty") or 0)
-            price = float(e.get("price") or 0)
-        except (TypeError, ValueError):
-            continue
-        if not code or qty <= 0:
+        qty, price, notional = execution_amounts(e)
+        if not code:
             continue
         cur = open_.get(code)
         if side == "BUY":
             if cur is None:
                 cur = open_[code] = {"kind": entry_kind_of(e.get("reason")), "date": e.get("trade_date", ""),
                                      "qty": 0, "pnl": 0.0, "known": True, "entry_kinds": set(),
-                                     "experimental_exit": False}
+                                     "experimental_exit": False, "external_exit": False}
             cur["entry_kinds"].add(entry_kind_of(e.get("reason")))
             cur["qty"] += qty
         elif side == "SELL":
@@ -95,18 +122,20 @@ def build_round_trips(executions: list[dict[str, Any]], cost_pct: float = 0.0) -
                 continue  # 봇이 매수하지 않은 보유분(외부 보유) 매도 → 학습 제외
             if entry_kind_of(e.get("reason")) == 'TEST_ORDER':
                 cur['experimental_exit'] = True
+            if entry_kind_of(e.get("reason")) == 'EXTERNAL':
+                cur['external_exit'] = True
             pnl = e.get("pnl")
-            if pnl is None:
+            if not finite_number(pnl):
                 cur["known"] = False
             else:
-                try:
-                    cur["pnl"] += float(pnl) - qty * price * cost_pct / 100.0
-                except (TypeError, ValueError):
+                cur["pnl"] += float(pnl) - notional * (cost_pct / 100.0)
+                if not finite_number(cur['pnl']):
                     cur["known"] = False
             cur["qty"] -= qty
             if cur["qty"] <= 0:
                 kind = episode_entry_kind(cur['entry_kinds'])
-                if cur["qty"] == 0 and cur["known"] and kind is not None and not cur['experimental_exit']:
+                if (cur["qty"] == 0 and cur["known"] and kind is not None
+                        and not cur['experimental_exit'] and not cur['external_exit']):
                     trips.append(RoundTrip(code, kind, cur["date"], e.get("trade_date", ""), cur["pnl"]))
                 del open_[code]
     return trips
@@ -155,6 +184,7 @@ class TradeInsights:
         self.max_day_gain = float(cfg.get("max_day_gain_pct", 15.0))
         self._market: tuple[float, str, InsightDecision] | None = None
         self.realtime_strength: Any = None   # Callable[[str], float | None] - 실시간 체결강도 (main 에서 연결)
+        validate_cost_pct(cost_pct)
         self.cost_pct = float(cost_pct)
         self.db = recorder
         self.client = client

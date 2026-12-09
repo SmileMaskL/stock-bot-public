@@ -5,7 +5,8 @@ No order API is imported or called here.
 """
 import re
 from collections import Counter
-from trade_insights import entry_kind_of, episode_entry_kind
+from trade_insights import (entry_kind_of, episode_entry_kind, execution_amounts,
+                            finite_number, validate_cost_pct)
 
 COHORT_START = '20261208'
 
@@ -17,38 +18,47 @@ def entry_provenance(reason):
 
 
 def episodes(rows, cost_pct=0.23, *, exclusions=None):
+    validate_cost_pct(cost_pct)
     active, closed = {}, []
     for row in rows:
-        code = row['code']; qty = int(row['qty']); price = float(row['price'])
-        if qty <= 0 or price <= 0:
-            continue
+        code = row['code']; qty, price, notional = execution_amounts(row)
         if row['side'] == 'BUY':
             cur = active.setdefault(code, dict(code=code, open_date=row['trade_date'],
                 entry_kind=entry_kind_of(row.get('reason')), entry_reason=row.get('reason') or '',
                 qty=0, bought_qty=0, entry_notional=0., sale_notional=0., gross_pnl=0.,
-                exit_reasons=[], known=True, entry_provenance=[], entry_kinds=[], experimental_exit=False))
+                exit_reasons=[], known=True, entry_provenance=[], entry_kinds=[], experimental_exit=False,
+                external_exit=False))
             kind = entry_kind_of(row.get('reason'))
             if kind not in cur['entry_kinds']:
                 cur['entry_kinds'].append(kind)
             provenance = entry_provenance(row.get('reason'))
             if provenance not in cur['entry_provenance']:
                 cur['entry_provenance'].append(provenance)
-            cur['qty'] += qty; cur['bought_qty'] += qty; cur['entry_notional'] += qty*price
+            cur['qty'] += qty; cur['bought_qty'] += qty; cur['entry_notional'] += notional
+            if not finite_number(cur['entry_notional']):
+                raise ValueError('Invalid cumulative entry notional')
         elif row['side'] == 'SELL' and code in active:
             cur = active[code]
-            cur['qty'] -= qty; cur['sale_notional'] += qty*price
+            cur['qty'] -= qty; cur['sale_notional'] += notional
+            if not finite_number(cur['sale_notional']):
+                raise ValueError('Invalid cumulative sale notional')
             cur['exit_reasons'].append(row.get('reason') or 'UNKNOWN')
             if entry_kind_of(row.get('reason')) == 'TEST_ORDER':
                 cur['experimental_exit'] = True
-            if row.get('pnl') is None:
+            if entry_kind_of(row.get('reason')) == 'EXTERNAL':
+                cur['external_exit'] = True
+            if not finite_number(row.get('pnl')):
                 cur['known'] = False
             else:
                 cur['gross_pnl'] += float(row['pnl'])
+                if not finite_number(cur['gross_pnl']):
+                    cur['known'] = False
             if cur['qty'] <= 0:
                 kind = episode_entry_kind(cur['entry_kinds'])
                 rejected = ('unmatched_quantity' if cur['qty'] != 0 else
                             'unverified_or_experimental_entry' if kind is None else
                             'experimental_exit' if cur['experimental_exit'] else
+                            'external_exit' if cur['external_exit'] else
                             'unknown_pnl' if not cur['known'] else None)
                 if rejected is None:
                     cur['entry_kind'] = kind
@@ -57,8 +67,10 @@ def episodes(rows, cost_pct=0.23, *, exclusions=None):
                     cur['source_commit'] = origins[0][0] if len(origins)==1 else 'mixed'
                     cur['news_cohort'] = ('news_marked' if origins[0][1] else 'without_news_marker') if len(origins)==1 and kind!='MIXED_STRATEGY' else 'mixed_entry_provenance'
                     cur['avg_entry_price'] = cur['entry_notional']/cur['bought_qty']
-                    cur['estimated_cost'] = cur['sale_notional']*cost_pct/100
+                    cur['estimated_cost'] = cur['sale_notional']*(cost_pct/100)
                     cur['estimated_net_pnl'] = cur['gross_pnl']-cur['estimated_cost']
+                    if not all(finite_number(cur[field]) for field in ('estimated_cost', 'estimated_net_pnl')):
+                        raise ValueError('Invalid estimated episode costs or net PnL')
                     match = re.search(r'기준가 ([\d,]+(?:\.\d+)?)', cur['entry_reason'])
                     target = float(match[1].replace(',','')) if match else None
                     cur['breakout_extension_pct'] = (cur['avg_entry_price']/target-1)*100 if target and cur['entry_kind']=='ENTRY' else None
@@ -151,4 +163,5 @@ def review(rows, cost_pct=0.23):
                 'Before/after periods have different markets and code versions; not causal A/B proof.',
                 'Intraday price paths and contemporaneous bid/ask are missing: changed exits and limit-fill PnL cannot be reconstructed.',
                 'Cost estimate excludes unknown additional live slippage; retain broker account returns separately.',
+                'Malformed execution amounts invalidate analysis; unknown or non-finite realized PnL and external exits are excluded, not treated as zero.',
             ]}

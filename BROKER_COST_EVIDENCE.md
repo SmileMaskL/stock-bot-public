@@ -49,3 +49,21 @@ https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domes
 주문번호 재사용 및 같은 주문의 정상 부분체결은 별도로 처리한다.
 수수료·세금도 누락·음수·비유한 값을 허용하지 않으며 숫자 확장은 기술적
 한도 안에서 검증한다. 이는 수수료율을 추정하거나 원본을 인증하는 기능이 아니다.
+
+2026-12-09 추가 확인 및 입력 검증:
+공식 기간별매매손익 예제의 출력에는 fee/tl_tax와 매수·매도 수수료·세금
+합계 필드가 있다. 그러나 문서는 HTS [0856]의 종목별 조회를 설명하며,
+출력 예제의 열 목록만으로 주문번호별 확정 비용이나 모의계좌 지원을
+확인할 수 없다. 해당 합계를 개별 주문 비용으로 변환하지 않는다.
+
+자료 확보 시에는 동일 모의계좌의 증권사 원본에서 거래일·주문번호·종목·방향,
+체결 수량·대금, 수수료·세금 금액, 자료의 조회 범위와 정산 상태를 확인해야 한다.
+주문번호가 없는 종목별·일별 자료는 참고 교차검증용이며 주문별 대사의 대체 자료가 아니다.
+모의계좌에서 원본을 제공하는 메뉴/API는 현재 확인되지 않았으므로 경로를 추측하지 않는다.
+
+입력에 계좌·통화가 명시되면 문서·체결·일별 관측의 동일 범위인지 검사한다.
+비정상 수량·가격이나 중복 체결 ID가 있으면 남은 정상 행만으로 전체 일치를
+판정하지 않는다. 원장·대회 기록을 삭제하거나 실제 비용을 0원으로 보충하지 않는다.
+
+[공식 기간별 손익 설명](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_period_trade_profit/inquire_period_trade_profit.py)
+[공식 출력 필드 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_period_trade_profit/chk_inquire_period_trade_profit.py)

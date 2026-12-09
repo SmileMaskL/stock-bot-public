@@ -110,8 +110,10 @@ def apply_cumulative_fill(holdings, order, cumulative_qty):
     if (not isinstance(order, dict) or not isinstance(order.get('code'), str)
             or not order['code'] or order['code'] != order['code'].strip()):
         raise ValueError('Invalid persisted order identity')
-    last = order.get('filled_qty',0)
-    values = [last,order['qty'],*holdings.values()]
+    # A missing replay checkpoint is unknown, not proof of zero prior fills.
+    # Defaulting it to zero can apply the same cumulative fill a second time.
+    last = order.get('filled_qty')
+    values = [last,order.get('qty'),*holdings.values()]
     if any(isinstance(v,bool) or not isinstance(v,int) or v<0 for v in values) or order['qty']==0:
         raise ValueError('Invalid persisted quantity')
     if isinstance(cumulative_qty,bool) or not isinstance(cumulative_qty,int):
@@ -119,7 +121,7 @@ def apply_cumulative_fill(holdings, order, cumulative_qty):
     if not 0 <= last <= cumulative_qty <= order['qty']:
         raise ValueError('Non-monotonic or excessive fill')
     delta = cumulative_qty-last
-    sign = 1 if order['side']=='BUY' else -1 if order['side']=='SELL' else None
+    sign = 1 if order.get('side')=='BUY' else -1 if order.get('side')=='SELL' else None
     if sign is None:
         raise ValueError('Invalid side')
     result = dict(holdings)

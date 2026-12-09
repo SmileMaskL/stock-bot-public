@@ -1,5 +1,7 @@
 import os
+import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import pytest
@@ -43,6 +45,41 @@ def test_invalid_fill_rolls_back_without_changing_state(tmp_path):
     assert snapshot(path)==before
 
 
+@pytest.mark.parametrize('side,start_qty', [('BUY', 0), ('SELL', 3)])
+def test_missing_restored_fill_checkpoint_cannot_apply_same_fill_twice(tmp_path, side, start_qty):
+    path = tmp_path/'synthetic.db'
+    create(path, {'SYNTH': start_qty}, dict(code='SYNTH', side=side, qty=3, filled_qty=0))
+    held, order = apply(path, 1)
+    assert held == {'SYNTH': 1 if side == 'BUY' else 2}
+    # Simulate an incomplete imported recovery record, not a broker response.
+    del order['filled_qty']
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE rehearsal_state SET order_json=? WHERE id=1', (json.dumps(order),))
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match='Invalid persisted quantity'):
+        apply(path, 1)
+    assert path.read_bytes() == before
+    assert snapshot(path) == (held, order)
+
+
+@pytest.mark.parametrize('column,payload', [
+    ('holdings', '{"SYNTH":3,"SYNTH":0}'),
+    ('order_json', '{"code":"SYNTH","side":"SELL","qty":3,"filled_qty":1,"filled_qty":0}'),
+    ('order_json', '{"code":"SYNTH","code":"OTHER","side":"SELL","qty":3,"filled_qty":1}'),
+])
+def test_duplicate_recovery_json_cannot_erase_exposure_or_replay_identity(tmp_path, column, payload):
+    path = fixture_db(tmp_path)
+    # Both columns and payloads are fixed synthetic test data.
+    with sqlite3.connect(path) as db:
+        db.execute(f'UPDATE rehearsal_state SET {column}=? WHERE id=1', (payload,))
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match='Ambiguous synthetic recovery JSON'):
+        snapshot(path)
+    with pytest.raises(ValueError, match='Ambiguous synthetic recovery JSON'):
+        apply(path, 1)
+    assert path.read_bytes() == before
+
+
 def test_cannot_overwrite_existing_ledger_or_create_missing_on_apply(tmp_path):
     path=fixture_db(tmp_path)
     before=path.read_bytes()
@@ -55,10 +92,10 @@ def test_cannot_overwrite_existing_ledger_or_create_missing_on_apply(tmp_path):
 
 
 @pytest.mark.parametrize('held,order', [
-    ({'SYNTH':True},dict(code='SYNTH',side='SELL',qty=3)),
-    ({'SYNTH':3},dict(code='SYNTH',side='SELL',qty=True)),
+    ({'SYNTH':True},dict(code='SYNTH',side='SELL',qty=3,filled_qty=0)),
+    ({'SYNTH':3},dict(code='SYNTH',side='SELL',qty=True,filled_qty=0)),
     ({'SYNTH':3},dict(code='SYNTH',side='SELL',qty=3,filled_qty=1.0)),
-    ({'SYNTH':-1},dict(code='SYNTH',side='BUY',qty=3)),
+    ({'SYNTH':-1},dict(code='SYNTH',side='BUY',qty=3,filled_qty=0)),
 ])
 def test_malformed_restored_quantities_fail_closed(tmp_path,held,order):
     path=tmp_path/'synthetic.db'
