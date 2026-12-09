@@ -2,7 +2,7 @@
 
 자동매매 루프(main.py)와 분리된 모듈이다. 사람이 order_cli.py 로 한 건씩 실행하는 주문만 다룬다.
 - 주문 전 검증: 설정 사용 여부, 세션, 휴장일, MODE 지원 여부, 지정가 필수, 호가단위, 1회 주문 한도, 현재가 대비 가격 범위
-- 전송 직전 세션 재확인(guard) → 세션이 바뀌었으면 보내지 않는다
+- 전송 직전 세션·거래일·계획/가격 관측 유효기간 재확인(guard)
 - 모든 시도는 logs/manual_orders.jsonl 에 남긴다(계좌번호·키는 기록하지 않음)
 - trades.db 는 건드리지 않는다. 국내(NXT) 매수분은 다음 정규장부터 봇이 '외부 보유 종목'으로 인식한다
   (risk.manage_external_holdings: true 이면 봇의 손절/청산 규칙이 적용됨).
@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict, dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,6 +20,9 @@ from kis_api import US_EXCHANGES, KISClient, _us_price_str, _validate_code, _val
 from market_sessions import (KST, NXT_MAIN, US_ORDER_SESSIONS, kr_session, us_reference_session, us_trading_day)
 
 NXT_SESSION_MAP = {"nxt_pre": "pre", "regular": "main", "nxt_after": "after"}
+# Manual confirmation and token/retry waits must not reuse an old price plan.
+# This is a local request-validity bound, not proof of exchange quote freshness.
+MANUAL_PLAN_MAX_AGE_SECONDS = 60
 
 
 class OrderRejected(Exception):
@@ -40,6 +43,10 @@ class OrderPlan:
     notional: float
     quote: float | None
     warnings: tuple[str, ...] = ()
+    created_at: datetime | None = None
+    quote_observed_at: datetime | None = None
+    trade_date: date | None = None
+    quote_time_basis: str = "local_observation_not_exchange_timestamp"
 
     def describe(self) -> str:
         unit = "USD" if self.currency == "USD" else "원"
@@ -59,24 +66,51 @@ def _side(side: str) -> str:
 
 
 def _aware(now: datetime) -> datetime:
-    if now.tzinfo is None:
+    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise OrderRejected("시간대 정보가 없는 시각으로는 세션을 판정할 수 없습니다.")
     return now
 
 
 def _check_band(price: float, quote: float | None, band_pct: float, require_quote: bool) -> list[str]:
-    if quote is None or quote <= 0:
+    if quote is None:
         if require_quote:
             raise OrderRejected("현재가를 확인하지 못해 가격 보호 범위를 검사할 수 없습니다 → 주문 중단.")
         return ["현재가 미확인: 가격 보호 범위 검사를 건너뜀(실제 전송 시에는 필수)"]
+    if not _valid_quote(quote):
+        raise OrderRejected("현재가는 유한한 양수여야 합니다 → 주문 중단.")
     diff = abs(price - quote) / quote * 100
     if diff > band_pct:
         raise OrderRejected(f"지정가가 현재가 대비 {diff:.2f}% 벗어남(허용 ±{band_pct}%). 가격을 다시 확인하세요.")
     return []
 
 
+def _valid_quote(quote: float | None) -> bool:
+    try:
+        return (not isinstance(quote, bool) and isinstance(quote, (int, float))
+                and math.isfinite(quote) and quote > 0)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _quote_time(now: datetime, quote: float | None, observed: datetime | None,
+                require_quote: bool) -> datetime | None:
+    """`now` is the caller's local observation time when none is supplied.
+
+    Cached callers must supply their original local observation timestamp.
+    Neither value claims to be the exchange's publication timestamp.
+    """
+    if quote is None:
+        return None
+    observed = _aware(now if observed is None else observed)
+    age = (_aware(now).astimezone(timezone.utc)-observed.astimezone(timezone.utc)).total_seconds()
+    if age < 0 or (require_quote and age > MANUAL_PLAN_MAX_AGE_SECONDS):
+        raise OrderRejected("현재가 관측 시각이 미래이거나 유효기간을 벗어났습니다 → 다시 조회하세요.")
+    return observed
+
+
 def plan_us_order(cfg: Any, now: datetime, symbol: str, side: str, qty: int, price: float,
-                  exchange: str = "NASD", quote: float | None = None, *, require_quote: bool = False) -> OrderPlan:
+                  exchange: str = "NASD", quote: float | None = None, *, require_quote: bool = False,
+                  quote_observed_at: datetime | None = None) -> OrderPlan:
     us = cfg.us
     if not us["enabled"]:
         raise OrderRejected("미국 주식 주문이 꺼져 있습니다(config.yaml 의 us.enabled: true 로 켜세요).")
@@ -112,13 +146,14 @@ def plan_us_order(cfg: Any, now: datetime, symbol: str, side: str, qty: int, pri
     if notional > float(us["max_order_usd"]):
         raise OrderRejected(f"주문금액 {notional:,.2f} USD 가 1회 한도(us.max_order_usd={us['max_order_usd']})를 초과합니다.")
     warnings += _check_band(price, quote, float(us["price_band_pct"]), require_quote)
+    observed = _quote_time(now, quote, quote_observed_at, require_quote)
     return OrderPlan("US", symbol, side, qty, float(price), exchange, session, daytime, "USD", notional, quote,
-                     tuple(warnings))
+                     tuple(warnings), created_at=now, quote_observed_at=observed, trade_date=trade_date)
 
 
 def plan_nxt_order(cfg: Any, now: datetime, code: str, side: str, qty: int, price: float, route: str | None = None,
                    quote: float | None = None, *, is_trading_day: Callable[[date], bool] | None = None,
-                   require_quote: bool = False) -> OrderPlan:
+                   require_quote: bool = False, quote_observed_at: datetime | None = None) -> OrderPlan:
     nxt = cfg.nxt
     if not nxt["enabled"]:
         raise OrderRejected("NXT 주문이 꺼져 있습니다(config.yaml 의 nxt.enabled: true, 실전투자 전용).")
@@ -152,20 +187,51 @@ def plan_nxt_order(cfg: Any, now: datetime, code: str, side: str, qty: int, pric
     if notional > float(nxt["max_order_krw"]):
         raise OrderRejected(f"주문금액 {notional:,.0f}원이 1회 한도(nxt.max_order_krw={nxt['max_order_krw']:,.0f})를 초과합니다.")
     warnings = _check_band(price, quote, float(nxt["price_band_pct"]), require_quote)
+    observed = _quote_time(now, quote, quote_observed_at, require_quote)
     if session != "main":
         warnings.append("프리/애프터마켓은 거래량이 적어 체결이 안 되거나 호가 차이가 클 수 있습니다. 모든 종목이 NXT 거래 대상은 아닙니다.")
     return OrderPlan("NXT", code, side, qty, float(price), route, session, False, "KRW", notional, quote,
-                     tuple(warnings))
+                     tuple(warnings), created_at=now, quote_observed_at=observed, trade_date=local.date())
+
+
+def _plan_is_current(plan: OrderPlan, now: datetime) -> bool:
+    """Fail closed for expired, restored-without-times or cross-session plans."""
+    try:
+        current, created, observed = (_aware(stamp) for stamp in
+                                      (now, plan.created_at, plan.quote_observed_at))
+        current_utc, created_utc, observed_utc = (stamp.astimezone(timezone.utc)
+                                                for stamp in (current, created, observed))
+        if (type(plan.trade_date) is not date or observed_utc > created_utc
+                or not all(0 <= (current_utc-stamp).total_seconds() <= MANUAL_PLAN_MAX_AGE_SECONDS
+                           for stamp in (created_utc, observed_utc))
+                or not _valid_quote(plan.quote)):
+            return False
+        if plan.market == 'US':
+            expected = (plan.session, plan.trade_date)
+            return (plan.session in US_ORDER_SESSIONS and plan.daytime == (plan.session == 'overnight')
+                    and all(us_reference_session(stamp) == expected for stamp in (current, created, observed)))
+        if plan.market == 'NXT':
+            if plan.session not in NXT_SESSION_MAP.values():
+                return False
+            for stamp in (current, created, observed):
+                local = stamp.astimezone(KST)
+                session = NXT_SESSION_MAP.get(kr_session(local))
+                if (local.date() != plan.trade_date or session != plan.session
+                        or (session == 'main' and local.time() < NXT_MAIN[0])):
+                    return False
+            return True
+        return False
+    except (AttributeError, TypeError, ValueError, OrderRejected, OverflowError):
+        return False
 
 
 def execute(plan: OrderPlan, client: KISClient, clock: Callable[[], datetime]) -> dict[str, Any]:
-    """계획대로 1회 전송. 전송 직전 세션이 계획 시점과 같은지 다시 확인한다(달라졌으면 OrderBlockedError)."""
+    """매 전송/재시도 직전 계획의 세션·거래일·최대 60초 로컬 관측 유효기간을 검사한다."""
+    guard = lambda: _plan_is_current(plan, clock())  # noqa: E731
     if plan.market == "US":
-        guard = lambda: us_reference_session(clock())[0] == plan.session  # noqa: E731
         return client.place_us_order(plan.symbol, plan.side, plan.qty, plan.price, plan.exchange,
                                      daytime=plan.daytime, guard=guard)
     if plan.market == "NXT":
-        guard = lambda: NXT_SESSION_MAP.get(kr_session(clock())) == plan.session  # noqa: E731
         return client.place_order(plan.symbol, plan.side, plan.qty, plan.price, "LIMIT", guard=guard,
                                   exchange=plan.exchange)
     raise OrderRejected(f"알 수 없는 시장: {plan.market!r}")

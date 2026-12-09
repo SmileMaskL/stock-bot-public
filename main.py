@@ -651,6 +651,21 @@ class TradingBot:
         """전송 직전(재시도 포함) 장 운영시간 재확인용."""
         return self._fatal_reconciliation_error is None and self.risk.is_market_open(self.clock())
 
+    @staticmethod
+    def _order_time_for_date(trade_date: str, now: datetime) -> datetime | None:
+        """Keep every send attempt bound to its original Korean trading date."""
+        if not isinstance(trade_date, str) or not isinstance(now, datetime):
+            return None
+        try:
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=KST)
+            elif now.utcoffset() is None:
+                return None
+            now = now.astimezone(KST)
+            return now if trade_date == now.strftime("%Y%m%d") else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
     def _ai_allows(self, trade_date: str, code: str, require_strong: bool = False) -> bool:
         """최신 AI 합의 기준 매수 허용 여부 (분석이 도중에 갱신돼 '매수 중단'이 됐을 수 있음).
         require_strong: AI 적극 매수(AI_MOMENTUM)는 기술적 돌파 없이 AI 근거만으로 사는 것이므로
@@ -667,8 +682,8 @@ class TradingBot:
         def guard() -> bool:
             if news_observation is not None:
                 news_observation.clear()
-            now = self.clock()
-            if not (self._fatal_reconciliation_error is None
+            now = self._order_time_for_date(trade_date, self.clock())
+            if not (now is not None and self._fatal_reconciliation_error is None
                     and self._running and self.risk.is_market_open(now) and is_entry_time(now, self.params)
                     and not self.risk.is_kill_switch(trade_date)):
                 return False
@@ -953,7 +968,10 @@ class TradingBot:
         if self.cfg.is_real and reason == TEST_ORDER:
             self.log.error("실전 모드 시험 주문 차단")
             return SKIPPED
-        now = self.clock()  # 조회/재시도로 시간이 흘렀을 수 있으므로 주문 직전에 다시 확인
+        now = self._order_time_for_date(trade_date, self.clock())
+        if now is None:
+            self.log.warning("주문 의도의 거래일과 현재 한국시간 날짜 불일치 → 주문 생략")
+            return SKIPPED
         if not self.risk.is_market_open(now):
             self.log.warning("장 운영시간이 아니므로 주문하지 않음: %s %s", side, code)
             return SKIPPED
@@ -1001,30 +1019,61 @@ class TradingBot:
         news_observation = {} if side == 'BUY' and self.cfg.raw.get('news_selection',{}).get('enabled') else None
         check = (self._buy_guard(trade_date, code, reason.startswith(AI_MOMENTUM), news_observation) if side == "BUY"
                  else self._market_guard)
+        prior_dispatch_intent = False
+
+        def current_order_time() -> datetime | None:
+            now = self._order_time_for_date(trade_date, self.clock())
+            if now is None and prior_dispatch_intent:
+                # A previous attempt passed the dispatch boundary. A later
+                # date rejection cannot prove that the original order failed.
+                raise OrderUncertainError("TRADE_DATE_CHANGED", "이전 전송 시도 후 거래일 변경 - 원래 주문 체결조회 필요")
+            return now
 
         def guard() -> bool:
+            nonlocal prior_dispatch_intent
             # 전송 직전 검사 통과 시 '실제 전송 시각'을 영속화 (토큰 발급 대기 61초 등 지연 후 전송돼도
             # 응답 유실 주문을 체결조회 접수시각과 정확히 매칭)
+            if current_order_time() is None:
+                return False
             try:
                 allowed_to_send = check()
             except Exception as exc:
+                if current_order_time() is None:
+                    return False
                 if news_observation is not None:
                     raise InvalidOrderError("최종 뉴스 검사 근거 생성 실패: 전송 차단") from exc
                 raise
+            if current_order_time() is None:
+                return False
             if not allowed_to_send:
                 return False
             if side == 'BUY' and self.risk.capital:
-                allowed, _ = self.risk.capital.allow_entry(trade_date,self.params.take_profit_pct,
-                    is_real=self.cfg.is_real,exclude_order_id=order_id)
+                try:
+                    allowed, _ = self.risk.capital.allow_entry(trade_date,self.params.take_profit_pct,
+                        is_real=self.cfg.is_real,exclude_order_id=order_id)
+                except Exception:
+                    if current_order_time() is None:
+                        return False
+                    raise
+                if current_order_time() is None:
+                    return False
                 if not allowed:
                     return False
+            sent_at = current_order_time()
+            if sent_at is None:
+                return False
             try:
                 if news_observation is not None:
-                    self.db.record_order_news_guard(order_id, self.clock(), news_observation)
+                    self.db.record_order_news_guard(order_id, sent_at, news_observation)
                 else:
-                    self.db.mark_order_sent(order_id, self.clock())
+                    self.db.mark_order_sent(order_id, sent_at)
             except Exception as exc:  # noqa: BLE001 - 대사 근거를 저장하지 못하면 전송 금지
+                if current_order_time() is None:
+                    return False
                 raise InvalidOrderError("주문 전송 시각/검사 근거 DB 기록 실패: 전송 차단") from exc
+            if current_order_time() is None:
+                return False
+            prior_dispatch_intent = True
             return True
 
         def record_uncertain(exc: Exception) -> str:

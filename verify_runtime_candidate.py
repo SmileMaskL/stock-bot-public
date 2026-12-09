@@ -19,7 +19,7 @@ from build_runtime_candidate import ROOT, build
 
 CRITICAL_SUITES = ('test_broker_reconciliation_integrity.py', 'test_paper_daily_query.py',
                    'test_protection_heartbeat.py', 'test_broker_cost_bounds.py', 'test_market_news.py',
-                   'test_order_news_evidence.py')
+                   'test_order_news_evidence.py', 'test_order_trade_date_guard.py')
 SELECT = ('uncertain or partial or duplicate or cancel or kill_switch or restart or bounded or limit or timeout or journal or capital'
           + ''.join(' or ' + Path(name).stem for name in CRITICAL_SUITES))
 

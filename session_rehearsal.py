@@ -3,7 +3,9 @@ Consumes the session policy and synthetic broker observations; never sends order
 """
 from datetime import datetime
 import math
-from domestic_session_policy import session_plan
+from domestic_session_policy import LIVE, PAPER, session_plan
+
+SESSION_NAMES = frozenset(session.name for session in PAPER + LIVE)
 
 
 def _valid_holdings(holdings):
@@ -63,6 +65,9 @@ def evaluate(now, *, session_name, venue, trading_day, verified_sessions,
     result['blockers'].extend(session['blocking_reasons'])
     if reconciled is not True:
         result['blockers'].append('broker_reconciliation_required')
+    if previous_session is not None and (
+            not isinstance(previous_session, str) or previous_session not in SESSION_NAMES):
+        result['blockers'].append('restored_session_invalid')
     if pending:
         result['blockers'].append('pending_orders_require_reconciliation')
         # Cancel remains on the ORIGINAL venue; cancel acknowledgment is not a fill.
@@ -74,13 +79,17 @@ def evaluate(now, *, session_name, venue, trading_day, verified_sessions,
         return result
     age = ((now-quote_at).total_seconds()
            if isinstance(quote_at, datetime) and quote_at.tzinfo is not None else None)
-    valid = (age is not None and 0 <= age <= 5 and
+    valid = (isinstance(quote_code, str) and bool(quote_code)
+             and not any(char.isspace() for char in quote_code)
+             and age is not None and 0 <= age <= 5 and
              all(isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and v>0
                  for v in (bid,ask)) and bid<=ask)
     if not valid:
         result['blockers'].append('quote_invalid_or_stale')
         return result
-    if previous_session and previous_session != session_name and any(holdings.values()):
+    # An absent previous session is legal for a flat first start, but cannot
+    # establish that restored exposure belongs to the current session.
+    if previous_session != session_name and any(holdings.values()):
         result['blockers'].append('carry_exposure_requires_review')
     if session['phase']=='flatten' and any(code != quote_code and qty>0 for code,qty in holdings.items()):
         result['blockers'].append('per_instrument_quote_required')

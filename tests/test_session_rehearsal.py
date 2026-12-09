@@ -121,3 +121,69 @@ def test_malformed_restored_quote_time_blocks_without_crashing_or_exit_intent(qu
     assert result['actions'] == []
     assert result['retained_holdings'] == {'SYNTH': 3}
     assert result['order_submission_enabled'] is False
+
+
+def entry_scenario(**overrides):
+    now = datetime(2026, 12, 8, 16, 1, tzinfo=KST)
+    args = dict(session_name='nxt_after', venue='NXT', trading_day=True,
+                verified_sessions=('nxt_after',), eligible_venues=('NXT',),
+                quote_code='SYNTH', quote_at=now, bid=100, ask=101,
+                holdings={'SYNTH': 3}, pending=[], reconciled=True,
+                previous_session='nxt_after')
+    args.update(overrides)
+    return evaluate(now, **args)
+
+
+def test_missing_previous_session_cannot_clear_restored_exposure_for_entry():
+    result = entry_scenario(previous_session=None)
+    assert result['blockers'] == ['carry_exposure_requires_review']
+    assert result['actions'] == []
+    assert result['retained_holdings'] == {'SYNTH': 3}
+    assert result['order_submission_enabled'] is False
+    assert result['rehearsal_only'] is True
+
+
+def test_missing_previous_session_allows_flat_initial_rehearsal_without_authorizing_orders():
+    result = entry_scenario(previous_session=None, holdings={})
+    assert result['blockers'] == []
+    assert result['actions'] == [{'kind': 'entry_evaluation_only', 'venue': 'NXT'}]
+    assert result['order_submission_enabled'] is False
+
+
+@pytest.mark.parametrize('previous_session', [False, 0, '', ' nxt_after', 'nxt_after ',
+                                            'unknown', [], {}])
+def test_malformed_previous_session_is_not_assumed_current_or_flat(previous_session):
+    for holdings in ({}, {'SYNTH': 3}):
+        result = entry_scenario(previous_session=previous_session, holdings=holdings)
+        assert result['blockers'] == ['restored_session_invalid']
+        assert result['actions'] == []
+        assert result['retained_holdings'] == holdings
+        assert result['order_submission_enabled'] is False
+
+
+def test_missing_session_provenance_preserves_exit_intent_but_never_claims_review_complete():
+    result = scenario(previous_session=None)
+    assert result['actions'] == [dict(kind='limit_exit_intent', code='SYNTH', qty=3,
+                                      venue='NXT', reference_bid=100)]
+    assert result['blockers'] == ['carry_exposure_requires_review', 'exit_fill_not_verified']
+    assert result['retained_holdings'] == {'SYNTH': 3}
+    assert result['order_submission_enabled'] is False
+
+
+@pytest.mark.parametrize('quote_code', [None, False, 0, '', ' SYNTH', 'SYNTH ', 'SY NTH',
+                                       'SYNTH\n', {}, []])
+def test_unidentified_quote_cannot_pass_flat_entry_checks(quote_code):
+    result = entry_scenario(quote_code=quote_code, holdings={})
+    assert result['blockers'] == ['quote_invalid_or_stale']
+    assert result['actions'] == []
+    assert result['retained_holdings'] == {}
+    assert result['order_submission_enabled'] is False
+
+
+@pytest.mark.parametrize('code', ['SYNTH', 'BRK.B', 'BRK-B'])
+def test_quote_identity_accepts_symbol_punctuation_and_exact_freshness_boundary(code):
+    stamp = datetime(2026, 12, 8, 16, 1, tzinfo=KST) - timedelta(seconds=5)
+    result = entry_scenario(quote_code=code, quote_at=stamp, holdings={}, previous_session=None)
+    assert result['blockers'] == []
+    assert result['actions'] == [{'kind': 'entry_evaluation_only', 'venue': 'NXT'}]
+    assert result['order_submission_enabled'] is False
