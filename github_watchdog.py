@@ -1,5 +1,6 @@
 """Read-only monitoring. Public output is limited to fixed incident codes."""
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -14,15 +15,21 @@ from github_paper_runner import git, unpack_state, PUBLIC_REPO, STATE_REPO
 KST=ZoneInfo('Asia/Seoul')
 BAD={'failure','cancelled','timed_out','action_required','startup_failure','stale'}
 STARTUP_HEARTBEAT_GRACE_SECONDS=420  # first five-minute snapshot plus bounded setup allowance
+PROTECTED_IDLE_CHECKPOINT='protected_idle_checkpoint_verified'
+# Compatibility only for the already-running child with the known early
+# capital-halt return. A newer source must never hide a heartbeat regression.
+LEGACY_PROTECTED_IDLE_SOURCES=frozenset({'d70ba2273fa6fab3d79da7e5dff3a132cb47b169'})
 
 
-def queue_snapshot_fills(db_path,key,base,*,active,now=None):
+def queue_snapshot_fills(db_path,key,base,*,active,now=None,diagnostics=None):
     from fill_alerts import queue_fills,NotificationLedgerAheadError,NotificationLedgerIntegrityError
     try:
         queue_fills(db_path,key,base)
     except NotificationLedgerIntegrityError:
         return ['notification_ledger_integrity_requires_review']
     except NotificationLedgerAheadError as exc:
+        if diagnostics is not None:
+            diagnostics['cursor_ahead']=True
         # The live runner can deliver a fill before its next five-minute DB
         # checkpoint. Never rewind the cursor or mistake a fresh snapshot for
         # the authoritative live DB. assess still checks age/interruption.
@@ -90,6 +97,70 @@ def startup_heartbeat_grace(now, checkpoint_at, heartbeat_at, active_status, sta
             and (heartbeat_at is None or heartbeat_at<started_at))
 
 
+def protected_idle_checkpoint(db, meta, now, checkpoint_at, started_at):
+    """Narrow degraded liveness evidence, never a normal trading heartbeat.
+
+    Older children return before heartbeat logging when capital protection
+    halts entry. Their fresh flat-account snapshots can prove protected idle
+    activity, but only within the same 15-minute freshness bound.
+    """
+    try:
+        if (meta.get('owner')!='github' or meta.get('dirty') is not True
+                or meta.get('session_source_commit') not in LEGACY_PROTECTED_IDLE_SOURCES
+                or not isinstance(started_at,datetime) or started_at.tzinfo is None
+                or not started_at<=checkpoint_at<=now
+                or started_at.astimezone(KST).date()!=now.astimezone(KST).date()):
+            return False
+        stored=dict(db.execute("SELECT key,value FROM meta WHERE key IN "
+            "('runtime_features_v1','capital_policy_v1','capital_drawdown_halt_v1','capital_policy_start_halt_v1')"))
+        runtime=json.loads(stored.get('runtime_features_v1','null'))
+        policy=json.loads(stored.get('capital_policy_v1','null'))
+        if (not isinstance(runtime,dict) or type(runtime.get('schema')) is not int or runtime['schema']!=1
+                or runtime.get('mode')!='virtual' or runtime.get('capital_protection_configured') is not True
+                or not isinstance(meta.get('session_source_commit'),str) or not meta['session_source_commit']
+                or runtime.get('source_commit')!=meta['session_source_commit']
+                or not isinstance(policy,dict) or policy.get('enabled') is not True):
+            return False
+        from capital_guard import validate
+        validate(policy)
+        halt_key={'historical':'capital_drawdown_halt_v1','policy_start':'capital_policy_start_halt_v1'}.get(
+            policy.get('peak_scope','historical'))
+        halt=stored.get(halt_key)
+        if not isinstance(halt,str) or not halt.strip():
+            return False
+        day=now.astimezone(KST).strftime('%Y%m%d')
+        daily=db.execute('SELECT kill_switch,kill_reason FROM daily_state WHERE trade_date=?',(day,)).fetchone()
+        if not daily or daily[0]!=1 or daily[1]!=halt:
+            return False
+        initialized=datetime.fromisoformat(runtime['observed_at'])
+        balances=db.execute('SELECT ts,trade_date,cash,total_equity,holdings_json FROM balances ORDER BY id DESC LIMIT 2').fetchall()
+        if len(balances)!=2 or initialized.tzinfo is None:
+            return False
+        observed_times=[]
+        for balance in balances:
+            observed=datetime.fromisoformat(balance[0])
+            if (observed.tzinfo is None or not started_at<=initialized<=observed<=checkpoint_at<=now
+                    or observed.astimezone(KST).strftime('%Y%m%d')!=day or balance[1]!=day
+                    or (now-observed).total_seconds()>900
+                    or any(isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value)
+                           for value in (balance[2],balance[3]))
+                    or balance[2]<0 or balance[3]<=0 or json.loads(balance[4])!=[]):
+                return False
+            observed_times.append(observed)
+        if observed_times[1]>=observed_times[0]:
+            return False
+        # Missing, malformed or ambiguous ledger state must not be interpreted
+        # as flat. Historical terminal orders remain untouched.
+        if any(type(row[0]) is not int or row[0]!=0 for row in db.execute('SELECT qty FROM positions')):
+            return False
+        terminal={'FILLED','CANCELLED','EXPIRED','REJECTED'}
+        if any(row[0] not in terminal for row in db.execute('SELECT status FROM orders')):
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=0, uncertain_orders=0,
            heartbeat_close=time(15,20), unsettled_orders=0, active_started_at=None):
     """Pure monitoring rules. No lease release, order, restart or account change."""
@@ -151,8 +222,9 @@ def inspect_private(now, heartbeat_close=time(15,20)):
     data=base/'data'
     unpack_state((state/'ledger.enc').read_bytes(),data,os.environ['STATE_ENCRYPTION_KEY'])
     # Backup delivery for the currently running older runner and missed final notifications.
+    queue_diagnostics={}
     queue_issues=queue_snapshot_fills(data/'trades.db',os.environ['STATE_ENCRYPTION_KEY'],base,
-        active=bool(meta.get('dirty')) and status=='in_progress',now=now)
+        active=bool(meta.get('dirty')) and status=='in_progress',now=now,diagnostics=queue_diagnostics)
     if queue_issues:
         return queue_issues
     heartbeat=None
@@ -164,6 +236,11 @@ def inspect_private(now, heartbeat_close=time(15,20)):
         beats=[l for l in latest if '[상태 정상]' in l]
         if beats:
             heartbeat=datetime.strptime(beats[-1][:19],'%Y-%m-%d %H:%M:%S').replace(tzinfo=ZoneInfo(meta.get('log_timezone','UTC')))
+    started_at=None
+    if (meta.get('dirty') and status=='in_progress'
+            and time(9,10)<=now.time().replace(tzinfo=None)<heartbeat_close
+            and (heartbeat is None or (now-heartbeat).total_seconds()>900)):
+        started_at=active_job_started_at(meta,run)
     with closing(sqlite3.connect((data/'trades.db').as_uri()+'?mode=ro',uri=True)) as db:
         if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':
             return ['private_ledger_integrity_failed']
@@ -174,13 +251,12 @@ def inspect_private(now, heartbeat_close=time(15,20)):
             if now-timedelta(minutes=20)<=dt<=now: errors+=1
         uncertain=db.execute("SELECT count(*) FROM orders WHERE status='UNCERTAIN'").fetchone()[0]
         unsettled=db.execute("SELECT count(*) FROM orders WHERE status IN ('PENDING_SUBMIT','UNCERTAIN','SUBMITTED','PARTIAL')").fetchone()[0]
-    started_at=None
-    if (meta.get('dirty') and status=='in_progress'
-            and time(9,10)<=now.time().replace(tzinfo=None)<heartbeat_close
-            and (heartbeat is None or (now-heartbeat).total_seconds()>900)):
-        started_at=active_job_started_at(meta,run)
-    return assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain,heartbeat_close,unsettled,
-                  active_started_at=started_at)
+        issues=assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain,heartbeat_close,unsettled,
+                      active_started_at=started_at)
+        if (issues==['trading_heartbeat_stale'] and not queue_diagnostics.get('cursor_ahead')
+                and protected_idle_checkpoint(db,meta,now,checkpoint_at,started_at)):
+            return [PROTECTED_IDLE_CHECKPOINT]
+        return issues
 
 def main():
     try:
@@ -205,6 +281,9 @@ def main():
             print('Monitoring: outside expected trading window.')
             return 0
         issues=inspect_private(now,parse_hhmm(cfg.market['close_time']))
+        if issues==[PROTECTED_IDLE_CHECKPOINT]:
+            print('MONITORING_DEGRADED: protected_idle_checkpoint_verified; regular trading heartbeat unavailable.')
+            return 0
         if issues:
             print('HEALTH_ALERT: '+','.join(issues))
             return 1
