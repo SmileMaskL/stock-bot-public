@@ -276,3 +276,15 @@ def test_same_day_afternoon_can_run_and_publish_normal_completion(synthetic_sess
     assert [meta['dirty'] for meta in synthetic_session.pushed]==[True,False]
     assert synthetic_session.pushed[-1]['last_completed_session']['segment']=='pm'
     assert synthetic_session.pushed[-1]['last_completed_session']['trade_date']=='2026-12-09'
+
+
+def test_child_initialization_phase_does_not_inherit_stale_parent_segment(synthetic_session,monkeypatch):
+    import os
+    import github_paper_runner as runner
+    monkeypatch.setenv('PAPER_ACTIVE_SEGMENT','pm')
+    assert synthetic_session.execute('am')==0
+    child_env=runner.subprocess.Popen.call_args.kwargs['env']
+    assert child_env['PAPER_ACTIVE_SEGMENT']=='am'
+    assert child_env['GITHUB_RUN_ID']=='synthetic-run'
+    assert child_env['GITHUB_RUN_ATTEMPT']=='1'
+    assert os.environ['PAPER_ACTIVE_SEGMENT']=='pm'

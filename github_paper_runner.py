@@ -236,7 +236,8 @@ def execute(segment):
         last_notified = -1
         alert_retry_at = 0.0
         child = subprocess.Popen([sys.executable, '-u', str(ROOT/'main.py'), '--config', str(config), *args],
-                                 stdout=private_log, stderr=subprocess.STDOUT)
+                                 stdout=private_log, stderr=subprocess.STDOUT,
+                                 env={**os.environ,'PAPER_ACTIVE_SEGMENT':segment})
         checkpoint = time.monotonic()
         release_meta = None
         try:

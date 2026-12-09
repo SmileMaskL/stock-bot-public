@@ -1,5 +1,27 @@
 """Record initialized capabilities, never mistake configuration for successful use."""
 import json
+import os
+import re
+
+
+def github_execution_binding(source_commit, env):
+    """Bind child initialization to its exact workflow attempt and segment.
+
+    Missing or inconsistent context remains unknown; never inherit a previous
+    segment's initialization as proof that the new child initialized.
+    """
+    unknown={'github_run_id':None,'github_run_attempt':None,'active_segment':None}
+    run,attempt,segment=(env.get(k,'') for k in
+        ('GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','PAPER_ACTIVE_SEGMENT'))
+    if (env.get('GITHUB_REPOSITORY')!='SmileMaskL/stock-bot-public'
+            or env.get('GITHUB_REF')!='refs/heads/main'
+            or not isinstance(source_commit,str) or re.fullmatch('[0-9a-f]{40}',source_commit) is None
+            or env.get('GITHUB_SHA')!=source_commit
+            or not all(isinstance(value,str) and re.fullmatch('[1-9][0-9]{0,19}',value)
+                       for value in (run,attempt))
+            or segment not in ('am','pm','check')):
+        return unknown
+    return {'github_run_id':int(run),'github_run_attempt':int(attempt),'active_segment':segment}
 
 
 def record_runtime_evidence(bot, source_commit, observed_at):
@@ -11,8 +33,10 @@ def record_runtime_evidence(bot, source_commit, observed_at):
         'dart_initialized':getattr(bot,'dart',None) is not None,
         'capital_protection_configured':bool(bot.cfg.risk.get('capital_protection',{}).get('enabled')),
         'cost_collection_supported':True,
+        'cost_collection_scope':'daily_aggregate_only',
         'cost_observation_verified':False,'news_profitability_verified':False,
         'meaning':'Initialization evidence only; inspect dated observations and fills for actual operation.',
+        **github_execution_binding(source_commit,os.environ),
     }
     bot.db.set_meta('runtime_features_v1',json.dumps(evidence,ensure_ascii=False))
     return evidence
