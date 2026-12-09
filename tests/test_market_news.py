@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 import pytest
 import market_news as news
 
@@ -59,3 +60,81 @@ def test_bok_policy_and_commentary_are_distinct():
     assert rows[0]['policy_decision']
     assert news.entry_pause({'fetched_at':NOW.isoformat(),'items':rows},NOW)
     assert not news.policy_title('bok','통화정책방향 관련 기자간담회')
+
+
+@pytest.mark.parametrize('existing_snapshot', [False, True])
+@pytest.mark.parametrize('failed_file,failed_operation', [
+    ('history', 'write_text'), ('history', 'replace'),
+    ('daily', 'write_text'), ('daily', 'replace'),
+])
+def test_failed_evidence_save_never_publishes_candidate_to_trading(
+        tmp_path, monkeypatch, existing_snapshot, failed_file, failed_operation):
+    monkeypatch.setattr(news, 'fetch_feed', lambda source, now: [])
+    clock = [NOW]
+    service = news.MarketNews(tmp_path, clock=lambda: clock[0], require_fresh=True)
+    previous = service.refresh() if existing_snapshot else service.snapshot
+    clock[0] += timedelta(minutes=1)
+    original = getattr(Path, failed_operation)
+    checked = []
+
+    def fail_save(path, *args, **kwargs):
+        kind = 'history' if path.name.startswith('news-evidence-') else 'daily'
+        if kind == failed_file:
+            # This runs at the exact failure window, before refresh/_run can
+            # catch the exception. Another thread sees only prior evidence.
+            assert service.snapshot is previous
+            if not existing_snapshot:
+                assert service.pause_reason(clock[0])
+            checked.append(kind)
+            raise OSError('Synthetic evidence persistence failure')
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, failed_operation, fail_save)
+    with pytest.raises(OSError, match='Synthetic evidence persistence failure'):
+        service.refresh()
+    assert checked == [failed_file]
+    assert service.snapshot is previous
+    daily = tmp_path / 'news-20261207.json'
+    if existing_snapshot:
+        assert json.loads(daily.read_text(encoding='utf-8')) == previous
+    else:
+        assert not daily.exists()
+
+
+def test_candidate_is_published_only_after_archive_and_daily_save(tmp_path, monkeypatch):
+    monkeypatch.setattr(news, 'fetch_feed', lambda source, now: [])
+    service = news.MarketNews(tmp_path, clock=lambda: NOW, require_fresh=True)
+    previous = service.snapshot
+    original = Path.replace
+    saved = []
+
+    def observe_save(path, target):
+        assert service.snapshot is previous
+        assert service.pause_reason(NOW)
+        result = original(path, target)
+        saved.append(Path(target).name)
+        return result
+
+    monkeypatch.setattr(Path, 'replace', observe_save)
+    snapshot = service.refresh()
+    assert saved == ['news-evidence-20261207.json', 'news-20261207.json']
+    assert service.snapshot is snapshot
+    assert not service.pause_reason(NOW)
+    assert json.loads((tmp_path / saved[0]).read_text(encoding='utf-8')) == [snapshot]
+    assert json.loads((tmp_path / saved[1]).read_text(encoding='utf-8')) == snapshot
+
+
+def test_background_refresh_failure_clears_previous_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(news, 'fetch_feed', lambda source, now: [])
+    service = news.MarketNews(tmp_path, clock=lambda: NOW, require_fresh=True)
+    service.refresh()
+    assert not service.pause_reason(NOW)
+
+    def fail_refresh():
+        service._stop.set()
+        raise OSError('Synthetic evidence persistence failure')
+
+    monkeypatch.setattr(service, 'refresh', fail_refresh)
+    service._run()
+    assert service.snapshot == {}
+    assert service.pause_reason(NOW)

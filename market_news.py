@@ -122,12 +122,7 @@ class MarketNews:
                     'fetched_at': now.isoformat(), 'sources': status,
                     'items': items, 'scope': 'Fed/ECB/BOK official releases; domestic DART handled separately'}
         snapshot['snapshot_id'] = hashlib.sha256(json.dumps(snapshot,sort_keys=True).encode()).hexdigest()[:16]
-        self.snapshot = snapshot
         self.folder.mkdir(parents=True, exist_ok=True)
-        target = self.folder / ('news-' + now.strftime('%Y%m%d') + '.json')
-        temp = target.with_suffix('.tmp')
-        temp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding='utf-8')
-        temp.replace(target)
         # Keep the observations referenced by order reasons, not only the latest
         # overwritten feed. Bounded per day and subject to dated-news retention.
         history_path = self.folder / ('news-evidence-' + now.strftime('%Y%m%d') + '.json')
@@ -137,6 +132,13 @@ class MarketNews:
         history_tmp = history_path.with_suffix('.tmp')
         history_tmp.write_text(json.dumps(history[-128:], ensure_ascii=False), encoding='utf-8')
         history_tmp.replace(history_path)
+        # Archive evidence before updating the latest report. The trading
+        # thread must not use a candidate whose evidence could not be saved.
+        target = self.folder / ('news-' + now.strftime('%Y%m%d') + '.json')
+        temp = target.with_suffix('.tmp')
+        temp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding='utf-8')
+        temp.replace(target)
+        self.snapshot = snapshot
         return snapshot
 
     def pause_reason(self, now):

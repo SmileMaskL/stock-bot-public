@@ -26,6 +26,12 @@ def test_elapsed_time_and_full_sample_never_authorize_live():
     assert r['confirmed_live_start_date'] is None
     assert r['assessment']['overall_score_out_of_10'] is None
     assert r['assessment']['implementation_completion_pct'] is None
+    policy = r['assessment']['score_policy']
+    assert policy['desired_review_target_out_of_10'] == 9.9
+    assert policy['scale_max'] == 10
+    assert policy['minimum_fraction_in_each_category'] == 0.9
+    assert policy['weights'] == {'profitability': 4, 'stability': 4, 'execution_integration': 2}
+    assert policy['live_authorized'] is False
     assert all(row['status'] == 'not_verified' for row in r['assessment']['requirements'])
 
 
@@ -35,6 +41,9 @@ def test_blocker_report_explains_acceptance_without_claiming_live_completion():
     for row in assessment_requirements()['requirements']:
         assert row['reason'] in text and row['acceptance'] in text
     assert '미측정' in text
+    assert '개선 목표: 9.9점 / 10점' in text
+    assert '기존 영역별 최소 기준 90%' in text
+    assert '표본 수·테스트 통과율이 99%여도 9.9점 달성을 뜻하지 않습니다' in text
 
 
 def test_future_cohort_has_zero_elapsed_progress():

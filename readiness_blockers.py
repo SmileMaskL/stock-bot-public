@@ -3,10 +3,12 @@
 These are open review requirements, not automatically observed failures.
 Closing one requires reviewed evidence, not a larger database or passing CI.
 """
-REVIEW_VERSION = '2026-12-08-v1'
+REVIEW_VERSION = '2026-12-09-v2'
 SCORE_POLICY = {
     'version':'profitability-stability-v1',
     'scale_max':10,
+    # User review goal only; never a measured score or automatic pass threshold.
+    'desired_review_target_out_of_10':9.9,
     'weights':{'profitability':4, 'stability':4, 'execution_integration':2},
     'minimum_fraction_in_each_category':0.9,
     'user_loss_targets_pct':{'daily':0.5,'peak_drawdown':0.5},
@@ -53,9 +55,10 @@ def assessment_requirements():
 def blocker_lines():
     return [
         '', '## 실전 전환 미완료 원인과 해소 조건', '',
-        '종합 점수·제작 완성도: 미측정. 9/10 또는 90% 이상이라는 검증 근거가 없습니다.',
+        '종합 점수·제작 완성도: 미측정. 9.9/10 목표 충족은 미검증입니다.',
+        f"개선 목표: {SCORE_POLICY['desired_review_target_out_of_10']:g}점 / {SCORE_POLICY['scale_max']:g}점. 실제 인수 기준별 근거와 종합 검토가 필요한 목표이며 현재 점수가 아닙니다.",
         '평가 배점: 수익성 4점 + 안정성 4점 + 실행 통합 2점. 내부 검토 기준이며 수익 보장이 아닙니다.',
-        '9점 이상 판정에는 각 영역도 90% 이상이고 필수 검증이 모두 충족되어야 합니다. 사용자 실전 승인은 별도입니다.',
+        '기존 영역별 최소 기준 90%와 필수 검증 요건은 그대로 유지합니다. 표본 수·테스트 통과율이 99%여도 9.9점 달성을 뜻하지 않습니다. 사용자 실전 승인은 별도입니다.',
         '사용자 목표: 하루 손실·계좌 고점 대비 하락 각각 0.5% 이내, 수익 상한 없음. 목표 달성이나 체결 가격을 보장하지 않습니다.',
         '수익성: 비용 차감 독립 성과·비교 기준·비용 민감도·시장 환경별 재현성. 안정성: 계좌 낙폭·손실 한도·대사/복구·감시.',
         '아래는 검토가 필요한 항목이며 당일 장애 발생 목록이 아닙니다. 뉴스 수집·DB 증가·테스트 통과만으로 완료 처리하지 않습니다.',
