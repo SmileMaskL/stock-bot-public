@@ -293,6 +293,9 @@ def _now() -> datetime:
 class TradeRecorder:
     """SQLite(trades.db) 영구 기록. 스레드 안전."""
 
+    ORDER_NEWS_GUARD_PREFIX = "order_news_guard:v1:"
+    MAX_ORDER_NEWS_GUARD_BYTES = 128 * 1024
+
     def __init__(self, db_path: str | Path, report_dir: str | Path = "reports") -> None:
         self.db_path = str(db_path)
         self.report_dir = Path(report_dir)
@@ -379,6 +382,54 @@ class TradeRecorder:
         cur = self._exec("UPDATE orders SET ts=? WHERE id=?", (sent.isoformat(timespec="seconds"), order_id))
         if cur.rowcount != 1:
             raise RuntimeError("Order intent missing; refusing unjournaled transmission")
+
+    def record_order_news_guard(self, order_id: int, sent: datetime, observation: dict[str, Any]) -> None:
+        """Commit one final-guard observation and send time BEFORE transport.
+
+        Append-only metadata retains each safe retry's actual decision inputs.
+        A guard pass is transmission intent, never proof of broker acceptance.
+        """
+        if (type(order_id) is not int or order_id <= 0 or not isinstance(sent, datetime)
+                or sent.tzinfo is None or not isinstance(observation, dict)
+                or type(observation.get('schema')) is not int or observation['schema'] != 1):
+            raise ValueError('Invalid order news observation')
+        checked = datetime.fromisoformat(observation['checked_at'])
+        if (checked.tzinfo is None or checked > sent
+                or checked.astimezone(KST).strftime('%Y%m%d') != observation.get('trade_date')
+                or sent.astimezone(KST).strftime('%Y%m%d') != observation.get('trade_date')):
+            raise ValueError('Invalid order news observation time')
+        selection = observation.get('selection')
+        if (not isinstance(selection, dict) or selection.get('status') != 'ready'
+                or not any(row.get('code') == observation.get('code') for row in selection.get('candidates', []))):
+            raise ValueError('Missing selected code in final news observation')
+        with self._lock:
+            # transaction() joins an existing transaction. That is unsuitable
+            # here: transport must not run before an outer caller commits.
+            if self._conn.in_transaction:
+                raise RuntimeError('Cannot journal a send inside an uncommitted transaction')
+            with self.transaction():
+                rows = self._query('SELECT trade_date,code,side,qty,status FROM orders WHERE id=?', (order_id,))
+                if (len(rows) != 1 or rows[0]['status'] != 'PENDING_SUBMIT' or rows[0]['side'] != 'BUY'
+                        or rows[0]['trade_date'] != observation.get('trade_date')
+                        or rows[0]['code'] != observation.get('code')):
+                    raise RuntimeError('Final news observation does not match the pending order')
+                prefix = f'{self.ORDER_NEWS_GUARD_PREFIX}{order_id}:'
+                keys = [row['key'] for row in self._query('SELECT key FROM meta WHERE key GLOB ?', (prefix + '*',))]
+                attempt = len(keys) + 1
+                if set(keys) != {prefix + str(n) for n in range(1, attempt)}:
+                    raise RuntimeError('Invalid prior order news attempt sequence')
+                evidence = {'schema': 1, 'phase': 'pre_dispatch_intent', 'broker_acceptance': 'unknown',
+                            'execution_verified': False, 'order_id': order_id, 'attempt': attempt,
+                            'trade_date': rows[0]['trade_date'], 'code': rows[0]['code'],
+                            'side': rows[0]['side'], 'qty': rows[0]['qty'],
+                            'send_intended_at': sent.isoformat(), 'observation': observation}
+                encoded = json.dumps(evidence, ensure_ascii=False, sort_keys=True, allow_nan=False)
+                if len(encoded.encode('utf-8')) > self.MAX_ORDER_NEWS_GUARD_BYTES:
+                    raise ValueError('Final news observation exceeds bounded journal size')
+                cur = self._exec('INSERT INTO meta(key,value) VALUES(?,?)', (prefix + str(attempt), encoded))
+                if cur.rowcount != 1:
+                    raise RuntimeError('Final news observation was not recorded')
+                self.mark_order_sent(order_id, sent)
 
     def set_order_number(self, order_id: int, odno: str, org_no: str) -> None:
         self._exec("UPDATE orders SET odno=?, org_no=?, updated_ts=? WHERE id=?",

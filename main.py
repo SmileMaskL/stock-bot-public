@@ -15,6 +15,7 @@ import signal
 import sys
 import threading
 import time as _time
+from copy import deepcopy
 from pathlib import Path
 from datetime import datetime, time, timedelta
 from typing import Any, Callable
@@ -271,18 +272,26 @@ class TradingBot:
                     codes.append(cand["code"])
         return codes
 
-    def _scan_codes(self, trade_date: str) -> list[str]:
+    def _scan_codes(self, trade_date: str, *, observed_at: datetime | None = None,
+                    macro_pause: str | None = None, selection_observation: dict | None = None) -> list[str]:
         """관측 대상 중 현재 뉴스 품질·종목 선정 조건을 통과한 매수 후보."""
         codes = self._candidate_codes(trade_date)
         if self.cfg.raw.get('news_selection',{}).get('enabled'):
             from news_selection import select_candidates
-            now=self.clock()
+            now=observed_at if observed_at is not None else self.clock()
             last_ok=getattr(self.dart,'last_ok',None)
-            pause=self.market_news.pause_reason(now) if self.market_news else 'Macro news unavailable'
+            pause=(self.market_news.pause_reason(now) if self.market_news else 'Macro news unavailable') if macro_pause is None else macro_pause
             try:
                 rows=self.db.disclosures_since((now-timedelta(days=1)).strftime('%Y%m%d'),codes)
                 selection=select_candidates(codes,rows,now,last_ok=last_ok,macro_pause=pause)
                 self.db.set_meta('news_selection:'+trade_date,json.dumps(selection,ensure_ascii=False))
+                if selection_observation is not None:
+                    selection_observation.update(selection=selection,
+                        selection_inputs={'codes':list(codes),
+                            'disclosures':[{key:row.get(key) for key in
+                                ('stock_code','rcept_dt','severity','rcept_no')} for row in rows],
+                            'last_ok':last_ok.isoformat() if last_ok is not None else None,
+                            'as_of':now.isoformat(),'macro_pause':pause})
                 return [r['code'] for r in selection['candidates']]
             except Exception as exc:
                 self._handle_error('news_selection',exc)
@@ -653,15 +662,56 @@ class TradingBot:
                              buy_confidence=float(self.cfg.ai["buy_confidence"]))
         return d.allow and (d.strong_buy or not require_strong)
 
-    def _buy_guard(self, trade_date: str, code: str, require_strong: bool = False) -> Callable[[], bool]:
+    def _buy_guard(self, trade_date: str, code: str, require_strong: bool = False,
+                   news_observation: dict | None = None) -> Callable[[], bool]:
         def guard() -> bool:
+            if news_observation is not None:
+                news_observation.clear()
             now = self.clock()
-            return (self._fatal_reconciliation_error is None
+            if not (self._fatal_reconciliation_error is None
                     and self._running and self.risk.is_market_open(now) and is_entry_time(now, self.params)
-                    and not self.risk.is_kill_switch(trade_date)
-                    and (not self.cfg.raw.get('news_selection',{}).get('enabled') or code in self._scan_codes(trade_date))
-                    and (self.market_news is None or not self.market_news.pause_reason(now))
-                    and self._ai_allows(trade_date, code, require_strong))
+                    and not self.risk.is_kill_switch(trade_date)):
+                return False
+            if not self.cfg.raw.get('news_selection',{}).get('enabled'):
+                return ((self.market_news is None or not self.market_news.pause_reason(now))
+                        and self._ai_allows(trade_date, code, require_strong))
+            if self.market_news is None:
+                return False
+            from market_news import entry_pause, SOURCES
+            # One immutable source observation drives BOTH final macro and
+            # selection checks. Never reread latest mutable metadata afterward.
+            source_snapshot=self.market_news.snapshot
+            snapshot=deepcopy(source_snapshot)
+            require_fresh=self.market_news.require_fresh
+            if not isinstance(snapshot,dict) or type(require_fresh) is not bool:
+                raise ValueError('Invalid final news observation')
+            pause=entry_pause(snapshot,now,require_fresh=require_fresh)
+            selected={}
+            codes=self._scan_codes(trade_date,observed_at=now,macro_pause=pause,
+                                   selection_observation=selected)
+            if code not in codes or pause or not self._ai_allows(trade_date,code,require_strong):
+                return False
+            if self.market_news.snapshot is not source_snapshot:
+                # A newer release arrived during validation; let the next
+                # cycle assess it instead of sending on superseded context.
+                return False
+            if news_observation is not None:
+                # Preserve every input used by entry_pause, without copying
+                # irrelevant RSS articles into every order. The digest binds
+                # this compact decision context to the full archived snapshot.
+                policy_items=[row for row in snapshot.get('items',[])
+                              if row.get('source') in SOURCES and row.get('policy_decision')]
+                news_observation.update(schema=1,trade_date=trade_date,code=code,
+                    checked_at=now.isoformat(),mode=self.cfg.mode,
+                    source_commit=os.getenv('GITHUB_SHA','unknown'),
+                    macro={'snapshot_id':snapshot.get('snapshot_id'),
+                           'snapshot_sha256':hashlib.sha256(json.dumps(snapshot,sort_keys=True,
+                               ensure_ascii=False,allow_nan=False).encode()).hexdigest(),
+                           'require_fresh':require_fresh,'pause_reason':pause,
+                           'inputs':{'fetched_at':snapshot.get('fetched_at'),
+                                     'sources':snapshot.get('sources',{}),'items':policy_items}},
+                    **selected)
+            return True
         return guard
 
     def _auto_cancel_allowed(self, order: dict[str, Any]) -> bool:
@@ -948,13 +998,20 @@ class TradingBot:
         # API 호출 전에 주문 의도를 먼저 영속화 → 호출 중 프로세스가 죽어도 재시작 시 체결조회로 대사
         order_id = self.db.record_order(code=code, side=side, qty=qty, price=limit_price if limit_price is not None else ref_price, order_type=order_type,
                                         reason=reason, status="PENDING_SUBMIT", trade_date=trade_date)
-        check = (self._buy_guard(trade_date, code, reason.startswith(AI_MOMENTUM)) if side == "BUY"
+        news_observation = {} if side == 'BUY' and self.cfg.raw.get('news_selection',{}).get('enabled') else None
+        check = (self._buy_guard(trade_date, code, reason.startswith(AI_MOMENTUM), news_observation) if side == "BUY"
                  else self._market_guard)
 
         def guard() -> bool:
             # 전송 직전 검사 통과 시 '실제 전송 시각'을 영속화 (토큰 발급 대기 61초 등 지연 후 전송돼도
             # 응답 유실 주문을 체결조회 접수시각과 정확히 매칭)
-            if not check():
+            try:
+                allowed_to_send = check()
+            except Exception as exc:
+                if news_observation is not None:
+                    raise InvalidOrderError("최종 뉴스 검사 근거 생성 실패: 전송 차단") from exc
+                raise
+            if not allowed_to_send:
                 return False
             if side == 'BUY' and self.risk.capital:
                 allowed, _ = self.risk.capital.allow_entry(trade_date,self.params.take_profit_pct,
@@ -962,9 +1019,12 @@ class TradingBot:
                 if not allowed:
                     return False
             try:
-                self.db.mark_order_sent(order_id, self.clock())
+                if news_observation is not None:
+                    self.db.record_order_news_guard(order_id, self.clock(), news_observation)
+                else:
+                    self.db.mark_order_sent(order_id, self.clock())
             except Exception as exc:  # noqa: BLE001 - 대사 근거를 저장하지 못하면 전송 금지
-                raise InvalidOrderError("주문 전송 시각 DB 기록 실패: 전송 차단") from exc
+                raise InvalidOrderError("주문 전송 시각/검사 근거 DB 기록 실패: 전송 차단") from exc
             return True
 
         def record_uncertain(exc: Exception) -> str:
