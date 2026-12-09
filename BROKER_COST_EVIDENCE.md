@@ -67,3 +67,12 @@ https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domes
 
 [공식 기간별 손익 설명](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_period_trade_profit/inquire_period_trade_profit.py)
 [공식 출력 필드 예제](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_period_trade_profit/chk_inquire_period_trade_profit.py)
+
+2026-12-09 사용자 확인:
+HTS [7451] 계좌별 거래내역 조회를 모의투자 접속에서 실행하면
+"모의투자에서는 해당 업무가 제공되지 않습니다"가 표시된다. 따라서 이 화면은
+모의 대회 계좌의 주문별 비용 원본 경로가 아니다. 일별주문체결 엑셀에는 비용 열이 없고,
+모의 주문상세 응답에는 일별 추정 합계만 있다. 다른 모의 경로가 증권사에서 확인되기
+전까지 주문별 비용 대사 항목은 미검증으로 유지하며, 일별 합계를 배분하거나
+보수적 가정을 확정 비용으로 기록하지 않는다. 실전 전환 후 소액 거래의 증권사 원본으로
+검증해야 할 수 있다.

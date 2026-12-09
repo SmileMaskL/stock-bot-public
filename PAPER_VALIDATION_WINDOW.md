@@ -81,3 +81,26 @@ be verified separately in the private report.
 
 Official quote reference:
 [KIS asking-price example, including demo branch](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/inquire_asking_price_exp_ccn/inquire_asking_price_exp_ccn.py).
+
+## Registering a user-approved window
+
+`paper-approval.yml` is manual-only (workflow_dispatch) and shares the trading
+workflow's single-owner concurrency group. `paper_validation_register.py`:
+
+- requires the typed phrase `APPROVE-PAPER-ONLY`, an approval id and three dates;
+- requires control state owned by GitHub, not dirty, no active run, and session
+  authorization covering the last date;
+- reads the ledger read-only: account scope, `capital_peak_v1` and
+  `capital_drawdown_halt_v1` are copied verbatim; no unresolved orders, no stored
+  positions, a balance row from the same KST day with zero holdings;
+- pins `GITHUB_SHA` and the effective configuration digest;
+- proves acceptance by running the production `configure` loader against a
+  disposable copy of the ledger, then writes the approval with exclusive create
+  (never overwrite) and publishes by fast-forward push only.
+
+It never contacts the broker, never orders, never sets `PAPER_VALIDATION_*`
+variables and refuses to run when the activation switch is already on. The
+ledger checks are stored evidence, not a live broker reconciliation; the
+runtime still syncs and observes the broker balance before any entry. Any
+later commit to `main` changes the source commit and invalidates the approval
+(fail closed: no paper-window entries).

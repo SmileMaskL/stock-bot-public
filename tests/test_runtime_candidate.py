@@ -97,7 +97,7 @@ def configure(cfg, risk):
         assert 'paper_validation_runtime.py' not in archive.namelist()
 
 
-@pytest.mark.parametrize('module', ['paper_validation', 'paper_validation_runtime'])
+@pytest.mark.parametrize('module', ['paper_validation', 'paper_validation_runtime', 'paper_validation_register'])
 def test_experiment_import_outside_removable_bootstrap_blocks_candidate(tmp_path, module):
     (tmp_path / 'main.py').write_text('import ' + module + '\n', encoding='utf-8')
     (tmp_path / (module + '.py')).write_text('', encoding='utf-8')

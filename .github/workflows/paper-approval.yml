@@ -1,0 +1,51 @@
+name: Paper validation approval registration
+# Manual only. Stores an already user-approved, paper-only window in encrypted
+# private state. It never trades, never contacts the broker and never sets the
+# PAPER_VALIDATION_* activation variables.
+on:
+  workflow_dispatch:
+    inputs:
+      approval_id:
+        description: Unique approval id (letters, digits, - and _)
+        required: true
+        type: string
+      trade_dates:
+        description: Three consecutive KRX trading dates, comma separated (YYYY-MM-DD)
+        required: true
+        type: string
+      confirm:
+        description: Type APPROVE-PAPER-ONLY
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  TZ: Asia/Seoul
+  PAPER_CONTINUE_AFTER_CONTEST: ${{ vars.PAPER_CONTINUE_AFTER_CONTEST }}
+  PAPER_VALIDATION_ENABLED: ${{ vars.PAPER_VALIDATION_ENABLED }}
+concurrency:
+  # Same single-owner group as the trading workflow: never runs beside a session.
+  group: domestic-paper-single-owner
+  cancel-in-progress: false
+jobs:
+  register:
+    if: github.repository == 'SmileMaskL/stock-bot-public' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Register paper-only approval (private output)
+        env:
+          STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+          STATE_KNOWN_HOSTS: ${{ secrets.STATE_KNOWN_HOSTS }}
+          APPROVAL_ID: ${{ inputs.approval_id }}
+          APPROVAL_TRADE_DATES: ${{ inputs.trade_dates }}
+          APPROVAL_CONFIRM: ${{ inputs.confirm }}
+        run: python paper_validation_register.py

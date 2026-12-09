@@ -11,7 +11,8 @@ import argparse
 ROOT = Path(__file__).resolve().parent
 EXCLUDED = {'backtest', 'order_cli', 'github_paper_runner', 'github_watchdog',
             'fill_alerts', 'server_runner', 'build_runtime_candidate', 'session_rehearsal',
-            'rehearsal_recovery', 'paper_validation', 'paper_validation_runtime'}
+            'rehearsal_recovery', 'paper_validation', 'paper_validation_runtime',
+            'paper_validation_register'}
 
 
 class RuntimeOnly(ast.NodeTransformer):
