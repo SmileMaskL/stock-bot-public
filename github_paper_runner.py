@@ -17,6 +17,7 @@ import tempfile
 import time
 import zipfile
 from contextlib import closing
+from copy import deepcopy
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from cryptography.fernet import Fernet
@@ -119,14 +120,20 @@ class State:
         self.folder = Path(folder)
         self.meta = json.loads((self.folder/'control.json').read_text())
 
-    def publish(self, data=None, key=None):
+    def publish(self, data=None, key=None, *, guard=None):
+        if guard is not None:
+            guard()
         if data is not None:
             payload = pack_state(data, key)
             (self.folder/'ledger.enc').write_bytes(payload)
+        if guard is not None:
+            guard()
         (self.folder/'control.json').write_text(json.dumps(self.meta, sort_keys=True), encoding='utf-8')
         git(self.folder, 'add', 'ledger.enc', 'control.json')
         git(self.folder, '-c', 'user.name=Paper state service', '-c', 'user.email=paper-state@users.noreply.github.com',
             'commit', '--allow-empty', '-m', 'Private paper session checkpoint')
+        if guard is not None:
+            guard()
         # Fast-forward push is a compare-and-swap lock. Never force push/reset/retry a conflicting lock.
         git(self.folder, 'push', 'origin', 'HEAD:runtime-state')
 
@@ -156,10 +163,12 @@ def execute(segment):
     if segment == 'check':
         args = ['--check']
     else:
+        from github_session_window import session_window_open
         deadline = {'am':'12:00', 'pm':'15:50'}[segment]
-        # A delayed morning job skips straight to the dependent afternoon job.
-        if now.strftime('%H:%M') >= deadline:
-            print('Session window has ended; no orders submitted.')
+        # A delayed AM job may hand off within the SAME KST day. A queued PM
+        # dependency must not claim the next morning's ownership or trade date.
+        if not session_window_open(segment, now, session_date=os.getenv('PAPER_SESSION_DATE')):
+            print('Session outside its eligible window; no orders submitted.')
             return 0
         if not eligible(state.meta, run_id, segment, now,
                         continue_after_contest=os.getenv('PAPER_CONTINUE_AFTER_CONTEST') == 'true'):
@@ -173,6 +182,9 @@ def execute(segment):
     def stop(*_):
         nonlocal stopped
         stopped = True
+    def require_not_stopped():
+        if stopped:
+            raise RuntimeError('Session interrupted; reconciliation required')
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     with (data/'private-console.log').open('wb') as private_log:
@@ -182,6 +194,7 @@ def execute(segment):
         child = subprocess.Popen([sys.executable, '-u', str(ROOT/'main.py'), '--config', str(config), *args],
                                  stdout=private_log, stderr=subprocess.STDOUT)
         checkpoint = time.monotonic()
+        release_meta = None
         try:
             while child.poll() is None:
                 if segment != 'check' and time.monotonic() >= alert_retry_at:
@@ -203,6 +216,9 @@ def execute(segment):
                     checkpoint = time.monotonic()
                     print('Paper session active; private checkpoint saved.', flush=True)
                 time.sleep(2)
+            # poll() can observe a clean exit in the same instant that a stop
+            # signal arrives, skipping the while-body interruption check.
+            require_not_stopped()
             if child.returncode != 0:
                 raise RuntimeError('Paper session failed; inspect private diagnostics')
             if segment == 'check':
@@ -235,6 +251,11 @@ def execute(segment):
                 (data/'logs').mkdir(exist_ok=True)
                 import shutil
                 shutil.copy2(data/'private-console.log', data/'logs'/f'console-{segment}.log')
+                require_not_stopped()
+                # Completion fields are tentative until release succeeds. A
+                # stopped/failed release must retain the prior completion
+                # history and the active owner needed for private recovery.
+                release_meta = deepcopy(state.meta)
                 # Keep an explicit provenance reference after releasing the
                 # active marker. A report must verify this run/attempt via
                 # GitHub, never guess it from the most recent successful run.
@@ -246,7 +267,11 @@ def execute(segment):
                 state.meta.update(dirty=False, active_run=None, active_segment=None)
                 state.meta.setdefault('completed', []).append(f'{now:%Y-%m-%d}:{segment}')
                 state.meta['completed'] = state.meta['completed'][-40:]
-                state.publish(data, key)
+                # Backup/compression and Git preparation may take time. Check
+                # for an observed stop through the last pre-push boundary;
+                # this does not claim atomicity with OS signals/network I/O.
+                state.publish(data, key, guard=require_not_stopped)
+                require_not_stopped()
             print('Read-only broker check passed.' if segment == 'check' else 'Paper session completed; encrypted private state saved.')
             return 0
         except BaseException:
@@ -259,6 +284,8 @@ def execute(segment):
                     child.wait()
             if segment != 'check':
                 # Retain dirty state even if the process exited cleanly after an external stop.
+                if release_meta is not None:
+                    state.meta = release_meta
                 state.meta['dirty'] = True
                 try:
                     private_log.flush()

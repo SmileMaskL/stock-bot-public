@@ -26,6 +26,8 @@ jobs:
     if: github.repository == 'SmileMaskL/stock-bot-public' && github.ref == 'refs/heads/main' && (inputs.mode == 'check' || vars.PAPER_ENABLED == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 230
+    outputs:
+      session_date: ${{ steps.paper_session.outputs.session_date }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,6 +37,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
       - name: Isolated paper session (private output)
+        id: paper_session
         env:
           STATE_DEPLOY_KEY: ${{ secrets.STATE_DEPLOY_KEY }}
           STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
@@ -46,6 +49,8 @@ jobs:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           SESSION_MODE: ${{ inputs.mode }}
         run: |
+          export PAPER_SESSION_DATE="$(TZ=Asia/Seoul date +%F)"
+          echo "session_date=$PAPER_SESSION_DATE" >> "$GITHUB_OUTPUT"
           if [ "$SESSION_MODE" = "check" ]; then
             python github_paper_runner.py --segment check
           else
@@ -74,4 +79,5 @@ jobs:
           KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}
           KIS_ACCOUNT_PRDT_CD: ${{ secrets.KIS_ACCOUNT_PRDT_CD }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          PAPER_SESSION_DATE: ${{ needs.morning.outputs.session_date }}
         run: python github_paper_runner.py --segment pm
