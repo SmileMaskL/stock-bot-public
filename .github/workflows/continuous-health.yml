@@ -44,7 +44,8 @@ jobs:
         run: python github_watchdog_loop.py --until 12:05
   afternoon:
     needs: morning
-    if: success() && github.repository == 'SmileMaskL/stock-bot-public' && github.event.repository.private == false
+    # Monitoring must resume after a failed morning runner, but never override cancellation.
+    if: always() && !cancelled() && needs.morning.result != 'cancelled' && github.repository == 'SmileMaskL/stock-bot-public' && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 265
     steps:

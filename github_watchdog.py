@@ -16,6 +16,8 @@ KST=ZoneInfo('Asia/Seoul')
 BAD={'failure','cancelled','timed_out','action_required','startup_failure','stale'}
 STARTUP_HEARTBEAT_GRACE_SECONDS=420  # first five-minute snapshot plus bounded setup allowance
 PROTECTED_IDLE_CHECKPOINT='protected_idle_checkpoint_verified'
+PROTECTED_IDLE_STARTUP_PENDING='protected_idle_startup_pending'
+LEGACY_PROTECTED_STARTUP_SECONDS=720
 # Compatibility only for the already-running child with the known early
 # capital-halt return. A newer source must never hide a heartbeat regression.
 LEGACY_PROTECTED_IDLE_SOURCES=frozenset({'d70ba2273fa6fab3d79da7e5dff3a132cb47b169'})
@@ -104,6 +106,21 @@ def protected_idle_checkpoint(db, meta, now, checkpoint_at, started_at):
     halts entry. Their fresh flat-account snapshots can prove protected idle
     activity, but only within the same 15-minute freshness bound.
     """
+    return _protected_idle_evidence(db,meta,now,checkpoint_at,started_at,minimum_current=2)
+
+
+def protected_idle_startup_pending(db, meta, now, checkpoint_at, started_at):
+    """Bounded legacy handoff only; one snapshot is not proof of progress."""
+    try:
+        if (not isinstance(started_at,datetime) or started_at.tzinfo is None
+                or not 0<=(now-started_at).total_seconds()<=LEGACY_PROTECTED_STARTUP_SECONDS):
+            return False
+    except (TypeError,ValueError,OverflowError):
+        return False
+    return _protected_idle_evidence(db,meta,now,checkpoint_at,started_at,minimum_current=1)
+
+
+def _protected_idle_evidence(db, meta, now, checkpoint_at, started_at, *, minimum_current):
     try:
         if (meta.get('owner')!='github' or meta.get('dirty') is not True
                 or meta.get('session_source_commit') not in LEGACY_PROTECTED_IDLE_SOURCES
@@ -134,12 +151,13 @@ def protected_idle_checkpoint(db, meta, now, checkpoint_at, started_at):
             return False
         initialized=datetime.fromisoformat(runtime['observed_at'])
         balances=db.execute('SELECT ts,trade_date,cash,total_equity,holdings_json FROM balances ORDER BY id DESC LIMIT 2').fetchall()
-        if len(balances)!=2 or initialized.tzinfo is None:
+        if (len(balances)!=2 or initialized.tzinfo is None
+                or not started_at<=initialized<=checkpoint_at<=now):
             return False
         observed_times=[]
         for balance in balances:
             observed=datetime.fromisoformat(balance[0])
-            if (observed.tzinfo is None or not started_at<=initialized<=observed<=checkpoint_at<=now
+            if (observed.tzinfo is None or not observed<=checkpoint_at<=now
                     or observed.astimezone(KST).strftime('%Y%m%d')!=day or balance[1]!=day
                     or (now-observed).total_seconds()>900
                     or any(isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value)
@@ -148,6 +166,8 @@ def protected_idle_checkpoint(db, meta, now, checkpoint_at, started_at):
                 return False
             observed_times.append(observed)
         if observed_times[1]>=observed_times[0]:
+            return False
+        if sum(observed>=initialized for observed in observed_times)<minimum_current:
             return False
         # Missing, malformed or ambiguous ledger state must not be interpreted
         # as flat. Historical terminal orders remain untouched.
@@ -253,9 +273,11 @@ def inspect_private(now, heartbeat_close=time(15,20)):
         unsettled=db.execute("SELECT count(*) FROM orders WHERE status IN ('PENDING_SUBMIT','UNCERTAIN','SUBMITTED','PARTIAL')").fetchone()[0]
         issues=assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain,heartbeat_close,unsettled,
                       active_started_at=started_at)
-        if (issues==['trading_heartbeat_stale'] and not queue_diagnostics.get('cursor_ahead')
-                and protected_idle_checkpoint(db,meta,now,checkpoint_at,started_at)):
-            return [PROTECTED_IDLE_CHECKPOINT]
+        if issues==['trading_heartbeat_stale'] and not queue_diagnostics.get('cursor_ahead'):
+            if protected_idle_checkpoint(db,meta,now,checkpoint_at,started_at):
+                return [PROTECTED_IDLE_CHECKPOINT]
+            if protected_idle_startup_pending(db,meta,now,checkpoint_at,started_at):
+                return [PROTECTED_IDLE_STARTUP_PENDING]
         return issues
 
 def main():
@@ -283,6 +305,9 @@ def main():
         issues=inspect_private(now,parse_hhmm(cfg.market['close_time']))
         if issues==[PROTECTED_IDLE_CHECKPOINT]:
             print('MONITORING_DEGRADED: protected_idle_checkpoint_verified; regular trading heartbeat unavailable.')
+            return 0
+        if issues==[PROTECTED_IDLE_STARTUP_PENDING]:
+            print('MONITORING_DEGRADED: protected_idle_startup_pending; awaiting second current-session snapshot, regular trading heartbeat unavailable.')
             return 0
         if issues:
             print('HEALTH_ALERT: '+','.join(issues))

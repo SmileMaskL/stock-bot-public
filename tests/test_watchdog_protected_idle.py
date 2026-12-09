@@ -52,6 +52,65 @@ def save_runtime(h):
     h.db.execute("UPDATE meta SET value=? WHERE key='runtime_features_v1'",(json.dumps(h.runtime),))
 
 
+def pending_handoff(h):
+    h.now=datetime(2026,12,9,12,10,36,tzinfo=watchdog.KST)
+    h.started=h.now.replace(minute=0,second=26)
+    h.checkpoint=h.now.replace(minute=5,second=53)
+    h.meta['active_segment']='pm'
+    h.runtime['observed_at']=h.now.replace(minute=0,second=52).isoformat()
+    save_runtime(h)
+    h.db.execute('UPDATE balances SET ts=? WHERE id=1',
+                 (h.now.replace(hour=11,minute=57,second=59).isoformat(),))
+    h.db.execute('UPDATE balances SET ts=? WHERE id=2',
+                 (h.now.replace(minute=0,second=58).isoformat(),))
+
+
+def test_legacy_handoff_waits_only_until_fixed_deadline_for_second_snapshot(idle_evidence):
+    h=idle_evidence
+    pending_handoff(h)
+    before=h.db.total_changes
+    assert h.check() is False
+    assert watchdog.protected_idle_startup_pending(h.db,h.meta,h.now,h.checkpoint,h.started)
+    assert h.db.total_changes==before
+    h.now=h.started+timedelta(seconds=720)
+    h.checkpoint=h.now  # Wrapper commits do not move the immutable start.
+    assert watchdog.protected_idle_startup_pending(h.db,h.meta,h.now,h.checkpoint,h.started)
+    h.now+=timedelta(seconds=1)
+    h.checkpoint=h.now
+    assert not watchdog.protected_idle_startup_pending(h.db,h.meta,h.now,h.checkpoint,h.started)
+    assert h.check() is False
+
+
+def test_second_post_initialization_snapshot_resolves_legacy_pending_without_regular_heartbeat(idle_evidence):
+    h=idle_evidence
+    pending_handoff(h)
+    h.db.execute('INSERT INTO balances VALUES (?,?,?,?,?,?)',
+                 (3,h.now.replace(minute=6,second=19).isoformat(),'20261209',1000,1000,'[]'))
+    h.checkpoint=h.now.replace(minute=10,second=55)
+    h.now=h.now.replace(minute=15)
+    assert h.check() is True
+    assert not watchdog.protected_idle_startup_pending(h.db,h.meta,h.now,h.checkpoint,h.started)
+
+
+@pytest.mark.parametrize('sql',[
+    'DELETE FROM balances WHERE id=1',
+    "UPDATE balances SET ts='2026-12-09T11:57:59+09:00' WHERE id=2",
+    "UPDATE balances SET holdings_json='{}' WHERE id=1",
+    "UPDATE balances SET holdings_json='[{\"qty\":1}]' WHERE id=2",
+    "UPDATE balances SET ts='2026-12-09T11:50:00+09:00' WHERE id=1",
+    "INSERT INTO orders VALUES ('PARTIAL')",
+    "INSERT INTO positions VALUES ('synthetic',1)",
+    "UPDATE daily_state SET kill_switch=0",
+    "UPDATE daily_state SET kill_reason='different protection'",
+    "DELETE FROM meta WHERE key='capital_drawdown_halt_v1'",
+])
+def test_pending_handoff_cannot_hide_nonflat_missing_or_unprotected_evidence(idle_evidence,sql):
+    h=idle_evidence
+    pending_handoff(h)
+    h.db.execute(sql)
+    assert not watchdog.protected_idle_startup_pending(h.db,h.meta,h.now,h.checkpoint,h.started)
+
+
 def test_two_fresh_flat_snapshots_prove_only_degraded_protected_idle_without_writes(idle_evidence):
     h=idle_evidence
     before=h.db.total_changes
@@ -137,8 +196,11 @@ def test_future_checkpoint_or_unknown_job_start_is_not_progress_evidence(idle_ev
 
 
 @pytest.mark.parametrize('case',['valid','errors','uncertain','checkpoint_stale','wrong_job','wrong_runtime','newer_fill_cursor'])
-def test_inspection_keeps_other_health_failures_and_labels_fallback(tmp_path,monkeypatch,idle_evidence,case):
+@pytest.mark.parametrize('pending',[False,True])
+def test_inspection_keeps_other_health_failures_and_labels_fallback(tmp_path,monkeypatch,idle_evidence,case,pending):
     h=idle_evidence
+    if pending:
+        pending_handoff(h)
     if case=='errors':
         h.db.execute('INSERT INTO errors VALUES (?)',(h.now.isoformat(),))
     elif case=='uncertain':
@@ -149,7 +211,7 @@ def test_inspection_keeps_other_health_failures_and_labels_fallback(tmp_path,mon
         h.runtime['mode']='real';save_runtime(h)
     h.db.commit()
     run={'id':123456,'run_attempt':2,'status':'in_progress','head_sha':'synthetic-legacy-source'}
-    job={'name':'morning','run_id':123456,'status':'in_progress','head_sha':'synthetic-legacy-source',
+    job={'name':'afternoon' if pending else 'morning','run_id':123456,'status':'in_progress','head_sha':'synthetic-legacy-source',
          'started_at':h.started.isoformat()}
     if case=='wrong_job':
         job['head_sha']='synthetic-other-source'
@@ -179,16 +241,18 @@ def test_inspection_keeps_other_health_failures_and_labels_fallback(tmp_path,mon
     monkeypatch.setattr(watchdog,'queue_snapshot_fills',queue)
     issues=watchdog.inspect_private(h.now)
     if case=='valid':
-        assert issues==[watchdog.PROTECTED_IDLE_CHECKPOINT]
+        assert issues==[watchdog.PROTECTED_IDLE_STARTUP_PENDING if pending else watchdog.PROTECTED_IDLE_CHECKPOINT]
     else:
         assert 'trading_heartbeat_stale' in issues
         assert watchdog.PROTECTED_IDLE_CHECKPOINT not in issues
+        assert watchdog.PROTECTED_IDLE_STARTUP_PENDING not in issues
         if case=='errors':assert 'private_runtime_errors_detected' in issues
         if case=='uncertain':assert 'uncertain_orders_require_review' in issues
         if case=='checkpoint_stale':assert 'private_checkpoint_stale' in issues
 
 
-def test_degraded_result_never_prints_regular_heartbeat_success(tmp_path,monkeypatch,capsys):
+@pytest.mark.parametrize('pending',[False,True])
+def test_degraded_result_never_prints_regular_heartbeat_success(tmp_path,monkeypatch,capsys,pending):
     class FixedDate(datetime):
         @classmethod
         def now(cls,tz=None):return cls(2026,12,9,10,tzinfo=watchdog.KST)
@@ -196,10 +260,14 @@ def test_degraded_result_never_prints_regular_heartbeat_success(tmp_path,monkeyp
     monkeypatch.setenv('GITHUB_EVENT_PATH',str(event))
     monkeypatch.setenv('PAPER_ENABLED','true')
     monkeypatch.setattr(watchdog,'datetime',FixedDate)
-    monkeypatch.setattr(watchdog,'inspect_private',lambda *args:[watchdog.PROTECTED_IDLE_CHECKPOINT])
+    result=watchdog.PROTECTED_IDLE_STARTUP_PENDING if pending else watchdog.PROTECTED_IDLE_CHECKPOINT
+    monkeypatch.setattr(watchdog,'inspect_private',lambda *args:[result])
     assert watchdog.main()==0
     output=capsys.readouterr().out
-    assert output=='MONITORING_DEGRADED: protected_idle_checkpoint_verified; regular trading heartbeat unavailable.\n'
+    if pending:
+        assert output=='MONITORING_DEGRADED: protected_idle_startup_pending; awaiting second current-session snapshot, regular trading heartbeat unavailable.\n'
+    else:
+        assert output=='MONITORING_DEGRADED: protected_idle_checkpoint_verified; regular trading heartbeat unavailable.\n'
     assert 'expected session and private state checks passed' not in output
 
 
