@@ -14,6 +14,15 @@ def test_order_journal_failure_blocks_transport_and_alerts(tmp_path, mode, side,
     bot._ai_allows = lambda *args: True
     bot.notifier.error = MagicMock()
     transport = MagicMock()
+    if mode == "real" and side == "SELL":
+        bot.manage_external = False
+        oid = db.record_order(code="005930", side="BUY", qty=1, price=10000, order_type="LIMIT",
+                              reason="ENTRY", status="FILLED", trade_date="20250602", odno="2")
+        db.record_execution(order_id=oid, odno="2", code="005930", side="BUY", qty=1, price=10000, trade_date="20250602")
+        db.update_order(oid, filled_qty=1, avg_fill_price=10000)
+        db.reset_position("005930", entry_date="20250602", avg_price=10000, qty=1)
+        bot._last_holdings["005930"] = 1
+        bot._last_sellable["005930"] = 1
     real_mark = db.mark_order_sent
 
     def mark(order_id, now):
@@ -30,9 +39,10 @@ def test_order_journal_failure_blocks_transport_and_alerts(tmp_path, mode, side,
 
     bot.client.place_order = send
     try:
-        assert bot._place('20250602', '005930', side, 1, 10000, 'ENTRY' if side == 'BUY' else 'STOP_LOSS') == 'REJECTED'
+        assert bot._place('20250602', '005930', side, 1, 10000, 'ENTRY' if side == 'BUY' else 'STOP_LOSS',
+                          limit_price=10000 if side == 'BUY' else None) == 'REJECTED'
         transport.assert_not_called()
-        assert db._query('SELECT status FROM orders')[0]['status'] == 'REJECTED'
+        assert db._query('SELECT status FROM orders ORDER BY id DESC')[0]['status'] == 'REJECTED'
         assert not bot.risk.lock.is_locked('005930')
         bot.notifier.error.assert_called_once()
     finally:
@@ -79,12 +89,12 @@ def test_order_journal_failure_retains_lock_and_prevents_retry(tmp_path, mode, f
         return {'odno':'synthetic', 'org_no':'test', 'message':'ok'}
     client.place_order = MagicMock(side_effect=send)
     try:
-        assert bot._place('20250602','005930','BUY',1,10000,'ENTRY') == 'UNCERTAIN'
+        assert bot._place('20250602','005930','BUY',1,10000,'ENTRY',limit_price=10000) == 'UNCERTAIN'
         assert bot.risk.lock.is_locked('005930')
         row = db.open_orders()[0]
         assert row['status'] in ('PENDING_SUBMIT', 'UNCERTAIN')
         assert not row['odno']  # partial acknowledgment transaction rolled back
-        assert bot._place('20250602','005930','BUY',1,10000,'ENTRY') == 'SKIPPED'
+        assert bot._place('20250602','005930','BUY',1,10000,'ENTRY',limit_price=10000) == 'SKIPPED'
         client.place_order.assert_called_once()
         assert bot.notifier.error.called
     finally:
@@ -105,7 +115,7 @@ def test_order_journal_ack_failure_recovers_by_broker_query_without_resubmit(tmp
     client.place_order = send
     db.set_order_number = MagicMock(side_effect=OSError('synthetic disk failure'))
     try:
-        assert bot._place('20250602','005930','BUY',1,10000,'ENTRY') == 'UNCERTAIN'
+        assert bot._place('20250602','005930','BUY',1,10000,'ENTRY',limit_price=10000) == 'UNCERTAIN'
         db.set_order_number = original
         client.orders[0]['order_time'] = clock().strftime('%H%M%S')
         bot._reconcile_orders(clock(), '20250602', allow_cancel=False)

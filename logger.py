@@ -9,6 +9,7 @@ import csv
 import json
 import logging
 import logging.handlers
+import math
 import queue
 import re
 import sqlite3
@@ -315,6 +316,60 @@ class TradeRecorder:
                 if col not in pcols:
                     self._conn.execute(f"ALTER TABLE positions ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
 
+    def daily_order_count(self, day: str) -> int:
+        return int(self._query("SELECT COUNT(*) AS n FROM orders WHERE trade_date=?",(day,))[0]["n"])
+
+    def knows_order_number(self, odno: str) -> bool:
+        return bool(self._query("SELECT 1 FROM orders WHERE odno=? LIMIT 1", (odno,)))
+
+    def recent_fill_codes(self, day, cutoff, side=None):
+        sql = "SELECT DISTINCT code FROM orders WHERE trade_date=? AND filled_qty>0 AND updated_ts>=?"
+        params = (day, cutoff)
+        if side:
+            sql += " AND side=?"
+            params += (side,)
+        return {r["code"] for r in self._query(sql,params)}
+
+    def other_order_totals(self, order, day):
+        group = (day, order["code"], order["side"])
+        known = self._query("SELECT COALESCE(SUM(qty),0) AS n FROM orders WHERE trade_date=? AND code=? "
+                            "AND side=? AND odno<>'' AND odno IS NOT NULL",group)
+        others = self._query("SELECT COALESCE(SUM(filled_qty),0) AS n, "
+            "COALESCE(SUM((SELECT SUM(e.qty*e.price) FROM executions e WHERE e.order_id=o.id)),0) AS amount "
+            "FROM orders o WHERE trade_date=? AND code=? AND side=? AND id<>?",group+(order["id"],))
+        return int(known[0]["n"]),int(others[0]["n"]),float(others[0]["amount"])
+
+    @property
+    def in_transaction(self) -> bool:
+        with self._lock:
+            return self._conn.in_transaction
+
+    def owned_shares(self, code: str, entry_date: str) -> int:
+        """Quantity supported by matched broker executions, never broker holdings alone."""
+        if len(entry_date) != 8 or not entry_date.isdecimal():
+            return 0
+        rows = self._query("""
+            SELECT e.*, o.id AS matched, o.qty AS requested, o.filled_qty AS filled, o.status AS order_state,
+                   o.avg_fill_price AS avg_fill, SUM(e.qty*e.price) OVER (PARTITION BY e.order_id) AS amount,
+                   SUM(e.qty) OVER (PARTITION BY e.order_id) AS summed
+            FROM executions e LEFT JOIN orders o ON e.order_id=o.id
+              AND o.code=e.code AND o.odno=e.odno AND o.side=e.side AND o.trade_date=e.trade_date
+            WHERE e.code=? AND e.trade_date>=? ORDER BY e.id
+            """, (code,entry_date))
+        qty = 0
+        for row in rows:
+            if (not row["matched"] or not row["odno"] or row["side"] not in ("BUY","SELL")
+                    or row["order_state"] in ("REJECTED","PENDING_SUBMIT","UNCERTAIN")
+                    or type(row["qty"]) is not int or row["qty"] <= 0
+                    or row["summed"] != row["filled"] or row["filled"] > row["requested"]
+                    or not math.isfinite(row["price"]) or row["price"] <= 0
+                    or not math.isclose(row["amount"],row["avg_fill"]*row["filled"],rel_tol=1e-9,abs_tol=1e-6)):
+                return 0
+            qty += row["qty"] if row["side"] == "BUY" else -row["qty"]
+            if qty < 0:
+                return 0
+        return qty
+
     @contextmanager
     def transaction(self) -> Iterator[None]:
         """여러 기록을 하나의 원자적 트랜잭션으로 묶는다 (중간 장애 시 전부 롤백)."""
@@ -334,6 +389,8 @@ class TradeRecorder:
     def bind_account(self, fingerprint: str) -> None:
         """DB 를 특정 MODE+계좌에 묶는다. 다른 계좌의 상태(Kill-Switch/미체결/포지션)가 섞이는 사고 방지."""
         rows = self._query("SELECT value FROM meta WHERE key='account'")
+        if self.get_meta("contest_stage_v1") is not None:
+            raise AccountMismatchError("Inactive contest staging data cannot be bound to a running bot.")
         if not rows:
             self._exec("INSERT INTO meta(key, value) VALUES('account', ?)", (fingerprint,))
         elif rows[0]["value"] != fingerprint:

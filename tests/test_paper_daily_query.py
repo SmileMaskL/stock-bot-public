@@ -12,7 +12,7 @@ def detail(odno,side,qty,filled,remaining):
             'ord_tmd':'090100','cncl_yn':'N','rjct_qty':'0'}
 
 
-@pytest.mark.parametrize('mode,tr',[('virtual','VTTC0081R'),('real','TTTC8001R')])
+@pytest.mark.parametrize('mode,tr',[('virtual','VTTC0081R'),('real','TTTC0081R')])
 def test_detail_route_preserves_pages_and_order_identity(tmp_path,mode,tr):
     session=MagicMock();session.post.return_value=token_resp()
     session.get.side_effect=[
@@ -29,7 +29,7 @@ def test_detail_route_preserves_pages_and_order_identity(tmp_path,mode,tr):
     assert len(calls)==2
     for call in calls:
         assert call.kwargs['headers']['tr_id']==tr
-        assert call.kwargs['params'].get('EXCG_ID_DVSN_CD')==('KRX' if mode=='virtual' else None)
+        assert call.kwargs['params'].get('EXCG_ID_DVSN_CD')==('KRX' if mode=='virtual' else 'ALL')
     assert calls[1].kwargs['params']['CTX_AREA_FK100']=='synthetic-f'
     assert calls[1].kwargs['params']['CTX_AREA_NK100']=='synthetic-n'
     assert calls[1].kwargs['headers']['tr_cont']=='N'

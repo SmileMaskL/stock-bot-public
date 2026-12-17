@@ -94,7 +94,7 @@ def test_cancel_exchange_and_price_market(tmp_path):
     assert kw["json"]["QTY_ALL_ORD_YN"] == "Y"
     c.cancel_order("91252", "77")
     _, kw = c.session.post.call_args
-    assert kw["headers"]["tr_id"] == "TTTC0803U" and "EXCG_ID_DVSN_CD" not in kw["json"]
+    assert kw["headers"]["tr_id"] == "TTTC0013U" and kw["json"]["EXCG_ID_DVSN_CD"] == "KRX"
     c.session.get.return_value = ok({"stck_prpr": "70100"})
     assert c.get_current_price("005930", market="NX")["price"] == 70100
     assert c.session.get.call_args[1]["params"]["FID_COND_MRKT_DIV_CODE"] == "NX"

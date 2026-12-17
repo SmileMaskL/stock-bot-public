@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from pathlib import Path
@@ -16,6 +17,8 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 import yaml
+from strategy import strategy_defaults
+from paper_profile import reference_risk, apply_profile
 from dotenv import load_dotenv
 
 KST = ZoneInfo("Asia/Seoul")
@@ -162,17 +165,8 @@ DEFAULTS: dict[str, Any] = {
         "token_refresh_margin_sec": 3600,
     },
     "watchlist": [],
-    "strategy": {
-        "ma_short": 5, "ma_long": 20, "momentum_ma": 20, "trend_price_ma": 0, "k": 0.5, "volume_avg_days": 5, "volume_ratio": 1.5,
-        "rsi_period": 14, "rsi_min": 50, "rsi_max": 70, "take_profit_pct": 3.5,
-        "take_profit_ratio": 0.5, "trailing_stop_pct": 1.5, "stop_loss_pct": 2.0,
-        "force_exit_time": "15:15", "allow_overnight": False, "entry_start_time": "09:05",
-        "entry_end_time": "15:00", "max_entries_per_code_per_day": 1, "volume_time_adjust": True,
-    },
-    "risk": {
-        "daily_loss_limit_pct": 3.0, "max_position_pct": 20.0, "max_positions": 5,
-        "fee_buffer_pct": 0.1, "order_timeout_sec": 120, "manage_external_holdings": True,
-    },
+    "strategy": strategy_defaults(),
+    "risk": reference_risk(),
     "market": {"open_time": "09:00", "close_time": "15:20", "exchange_close_time": "15:30", "report_time": "15:40",
                "extra_holidays": []},
     "loop": {"interval_sec": 10, "idle_interval_sec": 60, "entry_scan_sec": 60, "scan_budget_sec": 15},
@@ -205,7 +199,7 @@ DEFAULTS: dict[str, Any] = {
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    out = dict(base)
+    out = deepcopy(base)
     for key, value in (override or {}).items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
             out[key] = _deep_merge(out[key], value)
@@ -281,6 +275,13 @@ def validate_config(raw: dict[str, Any]) -> None:
         raise ConfigError('risk.paper_validation requires only a boolean enabled flag')
     if paper['enabled'] and mode != 'virtual':
         raise ConfigError('Paper validation cannot be enabled in live mode')
+    if type(s.get("bounded_entry_orders")) is not bool:
+        raise ConfigError("strategy.bounded_entry_orders must be a boolean")
+    if mode == "real" and (r.get("manage_external_holdings") is not False or not s["bounded_entry_orders"]):
+        raise ConfigError("Live profile requires isolated holdings and bounded entry")
+    s["max_breakout_extension_pct"] = _num(s, "max_breakout_extension_pct", "strategy.max_breakout_extension_pct", 0, 100)
+    if mode == "real" and not 0 < s["max_breakout_extension_pct"] <= 1:
+        raise ConfigError("Missing or unsafe breakout ceiling")
     # 전략
     ma_s = _num(s, "ma_short", "strategy.ma_short", 1, 250, integer=True)
     ma_l = _num(s, "ma_long", "strategy.ma_long", 2, 250, integer=True)
@@ -563,3 +564,20 @@ def confirm_real_mode(
         print("\n입력이 중단되어 종료합니다.")
         return False
     return True
+
+
+def load_domestic_runtime(path=None):
+    return enforce_domestic_runtime(load_config(path))
+
+
+def enforce_domestic_runtime(cfg):
+    if cfg.is_real:
+        raise ConfigError("Unapproved runtime candidate: live execution is disabled pending acceptance review.")
+    try:
+        for section in ("insights", "dart", "realtime"):
+            if cfg.raw[section] != DEFAULTS[section]:
+                raise ValueError("Unreviewed " + section + " settings")
+        apply_profile(cfg)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    return cfg

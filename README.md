@@ -3,6 +3,11 @@
 This source-only repository validates a domestic paper trading application.
 It does not support real-money orders through GitHub Actions.
 
+The [desktop mode selector](DESKTOP_MODE.md) is a separate Windows runtime
+candidate for supervised domestic trading. No live authorization ships with it.
+Only the operator's fresh, local, interactive approval can authorize orders for
+one regular session. Never put live keys into the paper workflows.
+
 ## Privacy and state
 
 Credentials are GitHub Actions secrets, never source files. The broker subprocess's

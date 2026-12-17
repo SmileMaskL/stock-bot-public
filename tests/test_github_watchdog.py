@@ -245,8 +245,8 @@ def test_private_snapshot_inspection_uses_verified_job_start_without_broker_acce
     def fake_unpack(payload,data,key):
         data.mkdir(parents=True)
         with sqlite3.connect(data/'trades.db') as db:
-            db.execute('CREATE TABLE errors(ts TEXT)')
-            db.execute('CREATE TABLE orders(status TEXT)')
+            from logger import SCHEMA
+            db.executescript(SCHEMA)
         if case=='healthy':
             logs=data/'logs';logs.mkdir()
             beat=NOW-timedelta(seconds=20)

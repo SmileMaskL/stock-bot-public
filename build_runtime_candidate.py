@@ -63,6 +63,8 @@ def build(destination, root=ROOT):
     root = Path(root)
     payload = {}
     pending = ['main']
+    if (root/'trade_mode.py').is_file():
+        pending.append('trade_mode')
     while pending:
         name = pending.pop()
         if name+'.py' in payload:
@@ -89,6 +91,11 @@ def build(destination, root=ROOT):
         'NOT APPROVED FOR LIVE TRADING. No credentials, config, ledger or experiments included.\n'
         'Requires separate acceptance testing, live configuration and explicit activation.\n'
         'Risk limits, reconciliation and duplicate prevention remain in runtime.\n').encode()
+    if 'trade_mode.py' in payload:
+        payload['StockBot.cmd'] = (
+            '@echo off\r\nsetlocal\r\ncd /d "%~dp0" || exit /b 2\r\n'
+            'python -E -s -B -X utf8 "%~dp0trade_mode.py" menu\r\n'
+            'set "rc=%errorlevel%"\r\npause\r\nexit /b %rc%\r\n').encode('ascii')
     manifest = {'live_approved':False, 'experimental_entrypoints_removed':['--test-order','--ai-test','paper_validation_window'],
                 'files':{p:hashlib.sha256(v).hexdigest() for p,v in payload.items()}}
     payload['manifest.json'] = json.dumps(manifest,indent=2).encode()

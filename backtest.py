@@ -5,7 +5,7 @@
   - 음봉(종가<시가) : 시가 → 고가 → 저가 → 종가
 경로를 따라 이동하면서 돌파 진입 / 익절 / 트레일링 / 손절 레벨을 '먼저 닿는 순서대로' 처리한다.
 장마감 청산은 종가로 근사한다 (15:15 가격 데이터가 없으므로).
-거래량 필터는 당일 '전체' 거래량을 사용하므로 실거래보다 다소 낙관적일 수 있다(미래 정보 일부 사용).
+거래량은 전일 완성 거래량을 대용한다. 채택 판단에는 portfolio_replay의 분봉 검증이 필요하다.
 
 사용 예)
   python backtest.py --csv data/005930.csv
@@ -196,7 +196,7 @@ class _Sim:
 
 def run_backtest(bars: Sequence[dict[str, Any]], params: StrategyParams, *, code: str = "TEST",
                  initial_cash: float = 10_000_000, costs: CostModel | None = None,
-                 position_pct: float = 100.0) -> BacktestResult:
+                 position_pct: float = 5.0) -> BacktestResult:
     costs = costs or CostModel()
     bars = sorted(bars, key=lambda b: str(b["date"]))
     if not math.isfinite(position_pct) or not (0 < position_pct <= 100):
@@ -213,9 +213,11 @@ def run_backtest(bars: Sequence[dict[str, Any]], params: StrategyParams, *, code
             target = breakout_target(bar["open"], float(prev["high"]), float(prev["low"]), params.k)
             entry_price = max(bar["open"], target)
             ok, _, _ = trend_filter(history, params, entry_price)  # 진입 시점 가격 기준 (실거래의 현재가와 동일)
-            vols = [float(b["volume"]) for b in history[-params.volume_avg_days:]]
+            # Daily diagnostics cannot observe intraday volume. Only use
+            # the previous completed session against its own prior history.
+            vols = [float(b["volume"]) for b in history[-params.volume_avg_days-1:-1]]
             avg_vol = sum(vols) / len(vols) if vols else 0
-            vol_ok = avg_vol > 0 and bar["volume"] >= avg_vol * params.volume_ratio
+            vol_ok = avg_vol > 0 and float(prev["volume"]) >= avg_vol * params.volume_ratio
             r = rsi([float(b["close"]) for b in history] + [entry_price], params.rsi_period)
             rsi_ok = r is not None and params.rsi_min <= r <= params.rsi_max
             entry_ok = ok and vol_ok and rsi_ok and bar["high"] >= target
@@ -234,7 +236,9 @@ def grid_search(bars: Sequence[dict[str, Any]], base: StrategyParams, *, ks: Seq
         p = replace(base, k=k, take_profit_pct=tp, stop_loss_pct=sl)
         m = run_backtest(bars, p, **kwargs).metrics
         rows.append({"k": k, "take_profit_pct": tp, "stop_loss_pct": sl, **m})
-    rows.sort(key=lambda r: (r["trades"] >= min_trades, r["total_return_pct"]), reverse=True)
+    for row in rows:
+        row.update(sample_ok=row["trades"] >= min_trades, eligible_for_selection=False)
+    # Keep declared candidate order. Daily paths do not select a winner.
     return rows
 
 
@@ -276,7 +280,7 @@ def _print_metrics(title: str, m: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="KIS 자동매매 전략 백테스트")
+    ap = argparse.ArgumentParser(description="일봉 진단만 지원 · 성과 검증은 portfolio_review.py 사용")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--csv", help="일봉 CSV 경로 (date,open,high,low,close,volume)")
     src.add_argument("--code", help="종목코드 (KIS API 로 일봉 다운로드, .env 필요)")
@@ -287,10 +291,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sl", type=float, help="손절률(%%)")
     ap.add_argument("--trail", type=float, help="트레일링 스탑(%%)")
     ap.add_argument("--overnight", action="store_true", help="오버나잇 허용")
-    ap.add_argument("--position-pct", type=float, default=100.0, help="1회 진입 시 자금 비중(%%)")
+    ap.add_argument("--position-pct", type=float, default=5.0, help="1회 진입 시 자금 비중(%%)")
     ap.add_argument("--grid", action="store_true", help="K/익절/손절 그리드 서치")
     ap.add_argument("--config", default=None)
+    ap.add_argument("--diagnostic-only",action="store_true",help="진단 전용 실행 확인")
     args = ap.parse_args(argv)
+    print("일봉 진단 전용 · 전일 거래량 대용 · 장중 체결 순서 미검증 · 전략 채택 금지")
 
     from config import ConfigError, load_config, load_secrets
 
@@ -315,6 +321,9 @@ def main(argv: list[str] | None = None) -> int:
         validate_cli_values(args.position_pct, overrides)
     except ValueError as exc:
         print(f"인자 오류: {exc}")
+        return 2
+    if not args.diagnostic_only:
+        print("진단에만 --diagnostic-only 옵션을 지정하세요.")
         return 2
     params = replace(params, **overrides)
     bt = cfg.backtest
@@ -345,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         import pandas as pd
 
         df = pd.DataFrame(rows)
-        print(df.head(15).to_string(index=False))
+        print(df.to_string(index=False))
         out = cfg.path("report_dir")
         out.mkdir(parents=True, exist_ok=True)
         fp = out / f"grid_{code}.csv"

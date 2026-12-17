@@ -47,7 +47,7 @@ def test_runtime_record_persists_exact_attempt_and_phase_without_result_claims(m
     for key,value in github_context().items():monkeypatch.setenv(key,value)
     saved={}
     bot=SimpleNamespace(cfg=SimpleNamespace(mode='virtual',raw={},risk={}),
-        db=SimpleNamespace(set_meta=lambda key,value:saved.update({key:value})))
+        db=SimpleNamespace(set_meta=lambda key,value:saved.update({key:value}),get_meta=saved.get))
     value=record_runtime_evidence(bot,'a'*40,datetime(2026,12,9,tzinfo=timezone.utc))
     assert (value['github_run_id'],value['github_run_attempt'],value['active_segment'])==(123456,2,'pm')
     assert json.loads(saved['runtime_features_v1'])==value
