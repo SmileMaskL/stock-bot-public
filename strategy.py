@@ -2,15 +2,15 @@
 
 1) 추세 필터  : 완성된 일봉 기준 MA(ma_short) > MA(ma_long)  [trend_price_ma>0 이면 OR 현재가 > MA(trend_price_ma)]
 2) 진입       : 현재가 >= 당일 시가 + (전일 고가 - 전일 저가) * K
-               AND 당일 누적 거래량 >= 최근 5일 평균 거래량 * 1.5
-               AND RSI(14) 50~70 (오늘 현재가를 마지막 종가로 간주)
+               AND 장중 환산 거래량(설정에 따라 누적량) >= 최근 5일 평균 거래량 * 1.5
+               AND RSI(14) 기본 45~75 (오늘 현재가를 마지막 종가로 간주)
 3) 분할 익절  : +3.5% 도달 시 50% 매도, 이후 고점 대비 -1.5% 하락 시 잔량 청산
 4) 손절/마감  : -2.0% 즉시 손절, 15:15 미청산 물량 전량 청산(allow_overnight=false 일 때)
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, time
 from enum import Enum
 from typing import Any, Sequence
@@ -33,14 +33,14 @@ def _strict_bool(value: Any, name: str) -> bool:
 
 @dataclass(frozen=True)
 class StrategyParams:
-    ma_short: int = 20
-    ma_long: int = 60
+    ma_short: int = 5
+    ma_long: int = 20
     k: float = 0.5
     volume_avg_days: int = 5
     volume_ratio: float = 1.5
     rsi_period: int = 14
-    rsi_min: float = 50.0
-    rsi_max: float = 70.0
+    rsi_min: float = 45.0
+    rsi_max: float = 75.0
     take_profit_pct: float = 3.5
     take_profit_ratio: float = 0.5
     trailing_stop_pct: float = 1.5
@@ -50,24 +50,21 @@ class StrategyParams:
     entry_start_time: time = time(9, 5)
     entry_end_time: time = time(15, 0)
     momentum_ma: int = 20          # AI 적극 매수(모멘텀 진입)의 '현재가 > N일선' 조건 (추세 필터와 별도)
-    trend_price_ma: int = 0        # >0 이면 추세 필터를 'MA정배열 OR 현재가 > N일선' 으로 완화 (0 = 정배열만)
+    trend_price_ma: int = 20        # >0 이면 추세 필터를 'MA정배열 OR 현재가 > N일선' 으로 완화 (0 = 정배열만)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "StrategyParams":
-        return cls(
-            ma_short=int(d.get("ma_short", 20)), ma_long=int(d.get("ma_long", 60)), k=float(d.get("k", 0.5)),
-            volume_avg_days=int(d.get("volume_avg_days", 5)), volume_ratio=float(d.get("volume_ratio", 1.5)),
-            rsi_period=int(d.get("rsi_period", 14)), rsi_min=float(d.get("rsi_min", 50)),
-            rsi_max=float(d.get("rsi_max", 70)), take_profit_pct=float(d.get("take_profit_pct", 3.5)),
-            take_profit_ratio=float(d.get("take_profit_ratio", 0.5)),
-            trailing_stop_pct=float(d.get("trailing_stop_pct", 1.5)), stop_loss_pct=float(d.get("stop_loss_pct", 2.0)),
-            force_exit_time=_hhmm(d.get("force_exit_time", "15:15")),
-            allow_overnight=_strict_bool(d.get("allow_overnight", False), "allow_overnight"),
-            entry_start_time=_hhmm(d.get("entry_start_time", "09:05")),
-            entry_end_time=_hhmm(d.get("entry_end_time", "15:00")),
-            momentum_ma=int(d.get("momentum_ma", 20)),
-            trend_price_ma=int(d.get("trend_price_ma", 0)),
-        )
+        values = {}
+        for f in fields(cls):
+            value = d.get(f.name, f.default)
+            if isinstance(f.default, time):
+                value = _hhmm(value)
+            elif isinstance(f.default, bool):
+                value = _strict_bool(value, f.name)
+            else:
+                value = type(f.default)(value)
+            values[f.name] = value
+        return cls(**values)
 
     @property
     def min_history(self) -> int:
@@ -77,6 +74,15 @@ class StrategyParams:
 # ---------------------------------------------------------------------------
 # 지표
 # ---------------------------------------------------------------------------
+def strategy_defaults():
+    """Canonical fallbacks. Both runners apply the resolved YAML overrides."""
+    defaults = {f.name: f.default.strftime("%H:%M") if isinstance(f.default, time)
+                else f.default for f in fields(StrategyParams)}
+    defaults.update(max_entries_per_code_per_day=1, volume_time_adjust=True,
+                    bounded_entry_orders=True, max_breakout_extension_pct=1.0)
+    return defaults
+
+
 def sma(values: Sequence[float], period: int) -> float | None:
     if period <= 0 or len(values) < period:
         return None

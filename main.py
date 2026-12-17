@@ -31,28 +31,24 @@ from trade_insights import TradeInsights
 from ai_accuracy import AIAccuracy
 from dart import DisclosureMonitor, valid_dart_key
 from realtime import RealtimeFeed
-from entry_guard import guard_entry
+from order_service import (submit, ReconciliationStatePersistenceError, TEST_ORDER, AI_MOMENTUM,
+                           SUBMITTED, UNCERTAIN, REJECTED, SKIPPED)
+from entry_guard import guard_entry, recheck_limit
 from strategy import breakout_target, EntrySignal
 from strategy import (ExitAction, PositionState, StrategyParams, day_fraction, evaluate_ai_momentum_entry,
                       evaluate_entry, evaluate_exit, is_entry_time)
 
 AI_NEWS_EXIT = "AI_NEWS_EXIT"
-AI_MOMENTUM = "AI_MOMENTUM"
+
 # 보유 물량 전량을 파는 청산 사유 (체결 완료 시 포지션 상태 초기화)
-TEST_ORDER = "TEST_ORDER"
+
 DART_EXIT = "DART_EXIT"   # 보유 종목에 상장폐지·횡령 등 중대 악재 공시 → 즉시 청산
 FULL_EXIT_REASONS = {"STOP_LOSS", "EOD_CLOSE", "TRAILING_STOP", "KILL_SWITCH", AI_NEWS_EXIT, TEST_ORDER, DART_EXIT}
 WAKE_COOLDOWN_SEC = 30    # 실시간 시세로 같은 종목 때문에 루프를 깨우는 최소 간격
 
-# _place() 결과
-SUBMITTED, UNCERTAIN, REJECTED, SKIPPED = "SUBMITTED", "UNCERTAIN", "REJECTED", "SKIPPED"
 ORDER_TIME_TOLERANCE_SEC = 5
 ORDER_MATCH_WINDOW_SEC = 60
 NOTHING_TO_CANCEL_CODES = {"40330000"}   # 모의투자 "정정/취소할 수량이 없습니다" (2026-11-25 실측)
-
-
-class ReconciliationStatePersistenceError(RuntimeError):
-    """Safety-state storage failed; do not publish a clean runner checkpoint."""
 
 
 def account_fingerprint(mode: str, account_no: str, prdt_cd: str) -> str:
@@ -103,13 +99,17 @@ class TradingBot:
         self.log = get_logger("bot")
         self.report_time = parse_hhmm(config.market["report_time"])
         self.order_timeout = int(config.risk["order_timeout_sec"])
-        self.manage_external = bool(config.risk.get("manage_external_holdings", True))
+        self.manage_external = config.mode == "virtual" and config.risk.get("manage_external_holdings") is True
+        self._inventory_conflict = False
+        self._urgent_quotes: set[str] = set()
+        self._interrupt_scan = False
         self._history_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._last_balance_sig: tuple | None = None
         self._last_balance_snap = -1e9
         self._last_heartbeat = -1e9
         self._reconcile_ok = True
         self._last_holdings: dict[str, int] = {}
+        self._last_sellable: dict[str, int] = {}
         self._unsynced: set[str] = set()   # 최근 체결이 잔고에 아직 반영 안 된 종목 (청산 판단은 DB 체결 기록 기준)
         self._scan_offset = 0
         self.scan_budget_sec = float(config.loop.get("scan_budget_sec", 15))
@@ -203,6 +203,9 @@ class TradingBot:
     def _sleep(self, seconds: float) -> None:
         end = _time.monotonic() + seconds
         while self._running and _time.monotonic() < end:
+            if self._interrupt_scan:
+                self._interrupt_scan = False
+                return
             _time.sleep(max(0.0, min(0.5, end - _time.monotonic())))
             if self._realtime_exit_trigger():
                 return   # 보유 종목이 손절/익절/트레일링 가격에 닿음 → 기다리지 않고 바로 점검
@@ -214,13 +217,16 @@ class TradingBot:
         now = _time.monotonic()
         for code, (stop, tp, trail) in list(self._exit_watch.items()):
             q = self.feed.quote(code)
-            if q is None or now - self._wake_at.get(code, -1e9) < WAKE_COOLDOWN_SEC:
+            if (not isinstance(q,dict) or type(q.get("price")) not in (int,float)
+                    or not math.isfinite(q["price"]) or q["price"] <= 0
+                    or now - self._wake_at.get(code, -1e9) < WAKE_COOLDOWN_SEC):
                 continue
             p = q["price"]
             hit = "손절" if p <= stop else "익절" if (tp is not None and p >= tp) else \
                 "트레일링" if (trail is not None and p <= trail) else ""
             if hit:
                 self._wake_at[code] = now
+                self._urgent_quotes.add(code)
                 self.log.info("실시간 시세 %s %s원 → %s 가격 도달, 즉시 점검", code, f"{p:,.0f}", hit)
                 return True
         return False
@@ -443,7 +449,7 @@ class TradingBot:
             return
         self._last_heartbeat = mono
         try:
-            n_orders = len(self.db._query("SELECT id FROM orders WHERE trade_date=?", (trade_date,)))
+            n_orders = self.db.daily_order_count(trade_date)
         except Exception:  # noqa: BLE001
             n_orders = -1
         pnl = ""
@@ -497,11 +503,44 @@ class TradingBot:
             self._last_balance_sig = sig
         held = {h["code"]: h for h in bal["holdings"]}
         self._last_holdings = {c: int(h["qty"]) for c, h in held.items()}
+        self._last_sellable = {c:int(h.get("ord_psbl_qty",0)) for c,h in held.items()}
         pending = self._pending_codes()
         # 최근 체결이 잔고에 아직 반영되지 않은 종목은 미체결 주문과 동일하게 '체결 기록 기준' 유지
         unsynced = self._unsynced_codes(trade_date, held)
         self._unsynced = unsynced
         pending = pending | unsynced
+        if self.cfg.is_real:
+            self.manage_external = False
+        if not self.manage_external:
+            # Never promote broker holdings to bot inventory, even on restart.
+            # A mixed or unresolved portfolio cannot start a fresh buy cycle.
+            conflicts = set()
+            for state in self.db.all_positions():
+                code = state["code"]
+                owned = self.db.owned_shares(code, state["entry_date"])
+                actual = self._last_holdings.get(code, 0)
+                if owned != actual or owned != state["qty"]:
+                    conflicts.add(code)
+                elif not owned and code not in pending and self._stale(state, 120):
+                    self.db.delete_position(code)
+            conflicts.update(c for c in held if self.db.get_position(c) is None)
+            self._inventory_conflict = bool(conflicts)
+            if conflicts:
+                self._note_once(trade_date + ":inventory",
+                                "외부 보유 또는 체결 대사 차이로 신규 진입 보류, 봇 보유분 청산 감시 유지")
+        else:
+            self._sync_opted_in_virtual_holdings(held, pending, trade_date)
+        if getattr(self.risk.capital, 'paper_window', None) is not None:
+            healthy = (self._reconcile_ok and not self._inventory_conflict and not self._unsynced and not self._identity_blocked_orders
+                       and self._fatal_reconciliation_error is None
+                       and self.feed is not None and self.feed.connected)
+            self.risk.capital.observe_snapshot(trade_date, bal, reconciled=healthy, now=self.clock())
+        return bal
+
+    def _sync_opted_in_virtual_holdings(self, held, pending, trade_date):
+        """Legacy virtual simulations only. Never adopt live holdings."""
+        if self.cfg.is_real or not self.manage_external:
+            raise RuntimeError("External inventory adoption prohibited")
         for state in self.db.all_positions():
             # 체결 직후 잔고 반영이 늦을 수 있으므로 미체결 주문이 있거나 최근 갱신된 포지션은 유지
             if state["code"] not in held and state["code"] not in pending and self._stale(state, 120):
@@ -509,8 +548,6 @@ class TradingBot:
         for code, h in held.items():
             state = self.db.get_position(code)
             if state is None:
-                if not self.manage_external:
-                    continue
                 self.db.upsert_position(code, entry_date=trade_date, avg_price=h["avg_price"],
                                         highest_price=max(h["avg_price"], h["current_price"]), partial_taken=False)
             elif h["avg_price"] > 0 and abs(state["avg_price"] - h["avg_price"]) > 1e-6 and code not in pending:
@@ -520,12 +557,6 @@ class TradingBot:
             # 보유 수량은 증권사 잔고 기준으로 동기화 (미체결 주문이 있으면 잔고 반영 지연 가능 → 체결 기록 기준 유지)
             if code not in pending:
                 self.db.set_position_qty(code, int(h["qty"]))
-        if getattr(self.risk.capital, 'paper_window', None) is not None:
-            healthy = (self._reconcile_ok and not self._unsynced and not self._identity_blocked_orders
-                       and self._fatal_reconciliation_error is None
-                       and self.feed is not None and self.feed.connected)
-            self.risk.capital.observe_snapshot(trade_date, bal, reconciled=healthy, now=self.clock())
-        return bal
 
     def _stale(self, state: dict[str, Any], seconds: float) -> bool:
         try:
@@ -637,24 +668,12 @@ class TradingBot:
                             f"주문 {order['odno']}: 같은 종목 미확정 주문이 여러 건이라 체결 합계로 귀속 불가 → 확정 보류")
             return None
         totals = self.client.get_order_totals(day, order["code"], order["side"])
-        bot_ord_qty = sum(int(r["qty"]) for r in self.db._query(
-            "SELECT qty FROM orders WHERE trade_date=? AND code=? AND side=? AND odno<>'' AND odno IS NOT NULL",
-            (day, order["code"], order["side"])))
+        bot_ord_qty, other_qty, other_amt = self.db.other_order_totals(order, day)
         if int(totals.get("ord_qty") or 0) > bot_ord_qty:
             # 증권사 주문 합계가 봇이 낸 주문보다 많음 = 수동(외부) 주문 존재 → 합계로는 귀속을 증명할 수 없음
             self._note_once(f"synth-manual-{day}-{order['code']}-{order['side']}",
                             f"주문 {order['odno']}: 같은 종목에 봇 외 주문(수동 주문 등)이 있어 체결 합계로 귀속 불가 → 확정 보류")
             return None
-        others = [o for o in self.db._query(
-            "SELECT id, filled_qty FROM orders WHERE trade_date=? AND code=? AND side=? AND id<>?",
-            (day, order["code"], order["side"], order["id"]))]
-        other_qty = sum(int(o["filled_qty"] or 0) for o in others)
-        other_amt = 0.0
-        if others:
-            ids = [int(o["id"]) for o in others]
-            rows = self.db._query(f"SELECT COALESCE(SUM(qty*price),0) AS amt FROM executions WHERE order_id IN "
-                                  f"({','.join('?' * len(ids))})", ids)
-            other_amt = float(rows[0]["amt"] or 0)
         mine_qty = int(totals["filled_qty"]) - other_qty
         mine_amt = float(totals["filled_amt"]) - other_amt
         if mine_qty > int(order["qty"]) or mine_qty < 0 or (mine_qty > 0 and mine_amt <= 0):
@@ -771,7 +790,7 @@ class TradingBot:
             return False
         # Cover direct callers too; reused ODNOs across dates must not cancel
         # an unresolved older order, nor bypass an identity mismatch barrier.
-        known = self.db._query("SELECT id FROM orders WHERE odno=?", (odno,))
+        known = self.db.knows_order_number(odno)
         candidates = [order for order in self.db.open_orders() if order["odno"] == odno]
         if known and (len(candidates) != 1 or not self._auto_cancel_allowed(candidates[0])):
             return False
@@ -984,223 +1003,7 @@ class TradingBot:
     # ==================================================================
     def _place(self, trade_date: str, code: str, side: str, qty: int, ref_price: float, reason: str,
                *, limit_price: float | None = None) -> str:
-        if self._fatal_reconciliation_error is not None:
-            return SKIPPED
-        paper_window = getattr(self.risk.capital, 'paper_window', None)
-        if paper_window is not None and (self.cfg.is_real or getattr(self.client, 'mode', None) != 'virtual'):
-            return SKIPPED
-        if paper_window is not None and side == 'BUY' and limit_price is None:
-            return SKIPPED
-        if paper_window is not None and reason == TEST_ORDER:
-            return SKIPPED
-        if self.cfg.is_real and reason == TEST_ORDER:
-            self.log.error("실전 모드 시험 주문 차단")
-            return SKIPPED
-        now = self._order_time_for_date(trade_date, self.clock())
-        if now is None:
-            self.log.warning("주문 의도의 거래일과 현재 한국시간 날짜 불일치 → 주문 생략")
-            return SKIPPED
-        if not self.risk.is_market_open(now):
-            self.log.warning("장 운영시간이 아니므로 주문하지 않음: %s %s", side, code)
-            return SKIPPED
-        paper_quote = None
-        if paper_window is not None and side == 'BUY':
-            # Fetch before entering KIS.request's throttled POST boundary. GET
-            # requests inside its guard would consume the rate slot and then
-            # send POST immediately after a quote, bypassing request spacing.
-            try:
-                balance = self._sync_balance(trade_date)
-                if self.risk.check_daily_loss(trade_date, balance['total_equity']):
-                    return SKIPPED
-                paper_quote = deepcopy(self.client.get_paper_orderbook(code))
-            except Exception as exc:
-                self._paper_state_failure(exc)
-                self._handle_error('paper_validation_preflight', exc)
-                return SKIPPED
-        if side == "BUY" and (not self._running or not is_entry_time(now, self.params)
-                              or self.risk.is_kill_switch(trade_date)
-                              or (self.market_news is not None and self.market_news.pause_reason(now))
-                              or not self._ai_allows(trade_date, code, reason.startswith(AI_MOMENTUM))):
-            self.log.info("진입 허용 시간 경과/Kill-Switch/최신 AI 판단 → 매수 생략: %s", code)
-            return SKIPPED
-        if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
-            self.log.warning("주문 수량 0주 이하 → 주문 생략: %s %s %r", side, code, qty)
-            return SKIPPED
-        if limit_price is not None and (side != 'BUY' or not math.isfinite(limit_price)
-                                       or limit_price <= 0 or limit_price > ref_price):
-            return SKIPPED
-        if side == 'BUY' and self.cfg.raw.get('news_selection',{}).get('enabled'):
-            if code not in self._scan_codes(trade_date):
-                return SKIPPED
-            selection=json.loads(self.db.get_meta('news_selection:'+trade_date) or '{}')
-            evidence=next((r.get('evidence',[]) for r in selection.get('candidates',[]) if r['code']==code),[])
-            reason += ' / source_commit '+os.getenv('GITHUB_SHA','unknown')
-            reason += ' / 뉴스선정 '+selection.get('as_of','unknown')+' DART '+','.join(evidence[:10])
-        if side == 'BUY' and self.risk.capital:
-            allowed, why = self.risk.capital.allow_entry(trade_date,self.params.take_profit_pct,is_real=self.cfg.is_real)
-            if not allowed:
-                self.log.info('신규 진입 비용/자본 보호: %s',why)
-                return SKIPPED
-            equity=self.risk.capital.latest_equity
-            budget=min(equity*self.risk.max_position_pct/100,
-                       self.risk.capital.position_budget(trade_date,equity,self.risk.max_positions))
-            if not math.isfinite(ref_price) or ref_price<=0 or qty*ref_price*(1+self.risk.fee_buffer_pct/100)>budget+1e-6:
-                self.log.info('신규 진입 자본 위험 예산 초과')
-                return SKIPPED
-            reason += ' / capital_guard_v1 (unverified cost assumptions)'
-            if paper_window is not None:
-                reason += ' / paper_validation_window'
-        order_type = 'LIMIT' if limit_price is not None else 'MARKET'
-        if side == "BUY" and not self.risk.lock.acquire(code, "BUY"):
-            self.log.info("주문 잠금 중 → 중복 매수 차단: %s", code)
-            return SKIPPED
-        if side == "SELL":
-            self.risk.lock.acquire(code, "SELL")  # 청산은 잠금과 무관하게 진행, 잠금만 설정
-
-        # API 호출 전에 주문 의도를 먼저 영속화 → 호출 중 프로세스가 죽어도 재시작 시 체결조회로 대사
-        order_id = self.db.record_order(code=code, side=side, qty=qty, price=limit_price if limit_price is not None else ref_price, order_type=order_type,
-                                        reason=reason, status="PENDING_SUBMIT", trade_date=trade_date)
-        news_observation = {} if side == 'BUY' and self.cfg.raw.get('news_selection',{}).get('enabled') else None
-        check = (self._buy_guard(trade_date, code, reason.startswith(AI_MOMENTUM), news_observation) if side == "BUY"
-                 else self._market_guard)
-        prior_dispatch_intent = False
-
-        def current_order_time() -> datetime | None:
-            now = self._order_time_for_date(trade_date, self.clock())
-            if now is None and prior_dispatch_intent:
-                # A previous attempt passed the dispatch boundary. A later
-                # date rejection cannot prove that the original order failed.
-                raise OrderUncertainError("TRADE_DATE_CHANGED", "이전 전송 시도 후 거래일 변경 - 원래 주문 체결조회 필요")
-            return now
-
-        def guard() -> bool:
-            nonlocal prior_dispatch_intent
-            # 전송 직전 검사 통과 시 '실제 전송 시각'을 영속화 (토큰 발급 대기 61초 등 지연 후 전송돼도
-            # 응답 유실 주문을 체결조회 접수시각과 정확히 매칭)
-            if current_order_time() is None:
-                return False
-            try:
-                allowed_to_send = check()
-            except Exception as exc:
-                self._paper_state_failure(exc)
-                if current_order_time() is None:
-                    return False
-                if news_observation is not None:
-                    raise InvalidOrderError("최종 뉴스 검사 근거 생성 실패: 전송 차단") from exc
-                raise
-            if current_order_time() is None:
-                return False
-            if not allowed_to_send:
-                return False
-            if side == 'BUY' and self.risk.capital:
-                try:
-                    allowed, _ = self.risk.capital.allow_entry(trade_date,self.params.take_profit_pct,
-                        is_real=self.cfg.is_real,exclude_order_id=order_id)
-                except Exception:
-                    if current_order_time() is None:
-                        return False
-                    raise
-                if current_order_time() is None:
-                    return False
-                if not allowed:
-                    return False
-            sent_at = current_order_time()
-            if sent_at is None:
-                return False
-            try:
-                if paper_window is not None and side == 'BUY':
-                    # Reserve the whole intent and dispatch/news evidence in one
-                    # committed transaction. An outer uncommitted caller cannot send.
-                    if self.db._conn.in_transaction:
-                        raise ValueError('Uncommitted outer paper validation transaction')
-                    def reserve_paper_intent():
-                        if not paper_window.reserve(order_id, code, qty, limit_price, trade_date,
-                                                    paper_quote, sent_at):
-                            raise ValueError('Paper validation reservation rejected')
-                        return True
-                    if news_observation is not None:
-                        self.db.record_order_news_guard(order_id, sent_at, news_observation,
-                                                        before_journal=reserve_paper_intent)
-                    else:
-                        with self.db.transaction():
-                            reserve_paper_intent()
-                            self.db.mark_order_sent(order_id, sent_at)
-                    if self.db._conn.in_transaction:
-                        raise ValueError('Paper validation reservation not committed')
-                elif news_observation is not None:
-                    self.db.record_order_news_guard(order_id, sent_at, news_observation)
-                else:
-                    self.db.mark_order_sent(order_id, sent_at)
-            except Exception as exc:  # noqa: BLE001 - 대사 근거를 저장하지 못하면 전송 금지
-                self._paper_state_failure(exc)
-                if paper_window is not None and not isinstance(exc, self.risk.capital.validation_error_types):
-                    self._paper_state_failure(exc, force=True)
-                if paper_window is not None and prior_dispatch_intent:
-                    raise OrderUncertainError('PAPER_WINDOW_JOURNAL', 'Prior paper dispatch requires reconciliation') from exc
-                if current_order_time() is None:
-                    return False
-                raise InvalidOrderError("주문 전송 시각/검사 근거 DB 기록 실패: 전송 차단") from exc
-            if current_order_time() is None:
-                return False
-            if paper_window is not None and side == 'BUY':
-                final_time = current_order_time()
-                try:
-                    quoted = datetime.fromisoformat(paper_quote['observed_at'])
-                    fresh = quoted.tzinfo is not None and 0 <= (final_time-quoted).total_seconds() <= 5
-                    allowed, _ = paper_window.entry_allowed(trade_date, exclude_order_id=order_id, now=final_time)
-                    if (not fresh or not allowed or self.cfg.mode != 'virtual'
-                            or getattr(self.client, 'mode', None) != 'virtual'):
-                        if prior_dispatch_intent:
-                            raise OrderUncertainError('PAPER_WINDOW_EXPIRED', 'Prior paper dispatch requires reconciliation')
-                        return False
-                except (TypeError, ValueError, KeyError):
-                    if prior_dispatch_intent:
-                        raise OrderUncertainError('PAPER_WINDOW_QUOTE', 'Prior paper dispatch requires reconciliation')
-                    return False
-            prior_dispatch_intent = True
-            return True
-
-        def record_uncertain(exc: Exception) -> str:
-            # PENDING_SUBMIT remains recoverable if storage is still unavailable.
-            # Never release the lock or retry the broker request on a journal error.
-            self._paper_state_failure(exc)
-            try:
-                self.db.update_order(order_id, status="UNCERTAIN", message=f"{type(exc).__name__}: {exc}"[:200])
-            except Exception as storage_exc:
-                self._handle_error("order_journal", storage_exc, extra="미확정 주문 잠금 유지; DB 복구 후 대사 필요")
-            self._handle_error("place_order", exc, extra=f"{side} {code} {qty}주 - 체결조회로 확인 예정")
-            return UNCERTAIN
-
-        try:
-            kwargs = {'price':limit_price} if limit_price is not None else {}
-            res = self.client.place_order(code, side, qty, order_type=order_type, guard=guard, **kwargs)
-        except ReconciliationStatePersistenceError:
-            raise
-        except OrderUncertainError as exc:
-            return record_uncertain(exc)
-        except (KISAPIError, InvalidOrderError) as exc:
-            try:
-                self.db.update_order(order_id, status="REJECTED", message=str(exc))
-            except Exception as storage_exc:
-                return record_uncertain(storage_exc)
-            self.risk.lock.release(code)
-            self._handle_error("place_order", exc, extra=f"{side} {code} {qty}주")
-            return REJECTED
-        except Exception as exc:  # noqa: BLE001 - 예상 못한 오류: 접수 여부 불확실 → 잠금 유지, 다른 종목 청산은 계속
-            self._paper_state_failure(exc)
-            return record_uncertain(exc)
-        try:
-            with self.db.transaction():
-                self.db.set_order_number(order_id, res["odno"], res["org_no"])
-                self.db.update_order(order_id, status="SUBMITTED", message=res["message"])
-        except Exception as exc:
-            return record_uncertain(exc)
-        side_kr = "매수" if side == "BUY" else "매도"
-        label = f'지정가 {limit_price:,.0f}원' if limit_price is not None else '시장가'
-        msg = f"[주문] {side_kr} {code} {qty}주 {label} (기준가 {ref_price:,.0f}원, {reason}) 주문번호 {res['odno']}"
-        self.log.info(msg)
-        self.notifier.trade(msg)
-        return SUBMITTED
+        return submit(self, trade_date, code, side, qty, ref_price, reason, limit_price=limit_price)
 
     # ==================================================================
     # 청산 관리
@@ -1224,6 +1027,13 @@ class TradingBot:
         """매도 주문 가능 수량 (보수적). 잔고 반영이 늦으면 증권사 매도가능수량이 미체결 매도를 빼지 않았을 수 있으므로
         검증된 보유량(잔고 지연 시 DB 체결 기록) - 미확정 매도 잔량(주문번호 미확인 포함)으로 한 번 더 제한."""
         held = int(h["qty"])
+        if self.cfg.is_real or not self.manage_external:
+            if not state:
+                return 0
+            owned = self.db.owned_shares(code, state["entry_date"])
+            if held < owned or owned != state["qty"]:
+                return 0
+            held = owned
         if code in self._unsynced and state is not None:
             # 잔고 지연 구간: DB 체결 기록(전량 청산 직후면 0주) 이하로만 매도 → 지연 잔고로 중복 매도 방지
             held = min(held, max(0, int(state.get("qty") or 0)))
@@ -1237,10 +1047,24 @@ class TradingBot:
         state = self.db.get_position(code)
         if state is None:
             return
+        if self.cfg.is_real or not self.manage_external:
+            owned = self.db.owned_shares(code, state["entry_date"])
+            if owned <= 0 or owned != state["qty"] or int(h["qty"]) < owned:
+                return
+            h = dict(h, qty=owned, avg_price=state["avg_price"])
         if code in self._unsynced and int(state.get("qty") or 0) <= 0:
             return   # 방금 전량 청산 체결됨 (잔고만 아직 이전 수량) → 관리할 보유분 없음
         # 주문 판단 가격은 항상 HTTPS(REST) 잔고/시세 기준. 실시간(ws, 비암호화) 시세는 루프를 깨우는 용도로만 사용
         price = h["current_price"]
+        if code in self._urgent_quotes:
+            self._urgent_quotes.discard(code)
+            try:
+                fresh = self.client.get_current_price(code)
+                if (fresh.get("trading_halt") is False and fresh.get("code",code) == code
+                        and type(fresh["price"]) in (int,float) and math.isfinite(fresh["price"]) and fresh["price"] > 0):
+                    price = fresh["price"]
+            except (KISAPIError, ValueError, TypeError, KeyError) as exc:
+                self._handle_error("exit_quote", exc, extra="HTTPS 잔고 가격으로 청산 검사 계속")
         if price <= 0:
             try:
                 price = self.client.get_current_price(code)["price"]
@@ -1320,7 +1144,7 @@ class TradingBot:
     def _liquidate_all(self, trade_date: str, balance: dict[str, Any], reason: str) -> None:
         if trade_date not in self._kill_notified:
             state = self.db.get_daily_state(trade_date)
-            self.notifier.error(f"KILL-SWITCH 발동: {state.get('kill_reason')} → 전 종목 청산 및 당일 신규 매수 중단")
+            self.notifier.error(f"KILL-SWITCH 발동: {state.get('kill_reason')} → 관리 대상 청산 및 당일 신규 매수 중단")
             self._kill_notified.add(trade_date)
         for o in self.db.open_orders():  # 미체결 매수 주문 취소
             if o["side"] == "BUY" and o["odno"]:
@@ -1328,7 +1152,7 @@ class TradingBot:
         # 미체결 매도(예: 분할익절 대기)가 있어도 나머지 잔량은 청산.
         # ord_psbl_qty 는 증권사가 이미 접수된 매도 수량을 제외해 계산하므로 초과 매도가 생기지 않음.
         for h in balance["holdings"]:
-            if not self.manage_external and self.db.get_position(h["code"]) is None:
+            if (self.cfg.is_real or not self.manage_external) and self.db.get_position(h["code"]) is None:
                 continue
             try:
                 qty = self._sellable_qty(h["code"], h, self.db.get_position(h["code"]), self.db.open_orders())
@@ -1359,13 +1183,8 @@ class TradingBot:
     def _recent_fill_codes(self, trade_date: str, side: str | None = None) -> set[str]:
         """최근 UNSETTLED_WINDOW_SEC 안에 체결이 기록된 종목 (증권사 잔고 반영이 늦을 수 있는 구간)."""
         cutoff = (self.clock() - timedelta(seconds=self.UNSETTLED_WINDOW_SEC)).isoformat(timespec="seconds")
-        sql = "SELECT DISTINCT code FROM orders WHERE trade_date=? AND filled_qty>0 AND updated_ts>=?"
-        params: tuple[Any, ...] = (trade_date, cutoff)
-        if side:
-            sql += " AND side=?"
-            params += (side,)
         try:
-            return {r["code"] for r in self.db._query(sql, params)}
+            return self.db.recent_fill_codes(trade_date, cutoff, side)
         except Exception as exc:  # noqa: BLE001 - 보조 확인이므로 실패해도 계속
             self.log.debug("최근 체결 조회 실패: %s", exc)
             return set()
@@ -1393,6 +1212,9 @@ class TradingBot:
         return codes
 
     def _scan_entries(self, trade_date: str, balance: dict[str, Any]) -> None:
+        if self._inventory_conflict or (not self.manage_external and any(
+                not self.db.get_position(h["code"]) for h in balance["holdings"])):
+            return
         holding_codes = {h["code"] for h in balance["holdings"]}
         holding_codes |= self._unsettled_buy_codes(trade_date, holding_codes)
         pending = self._pending_codes()
@@ -1428,6 +1250,10 @@ class TradingBot:
             if not self._running:          # 종료 요청 → 신규 매수 탐색 중단 (청산 주문은 영향 없음)
                 break
             # 시간 예산 초과 시 탐색을 멈추고 다음 사이클에 이어서 진행 → 손절/Kill-Switch 감시가 밀리지 않음
+            if self._realtime_exit_trigger():
+                self._scan_offset = (offset + idx) % len(codes)
+                self._interrupt_scan = True
+                return
             if _time.monotonic() - started > self.scan_budget_sec:
                 self._scan_offset = (offset + idx) % len(codes)
                 self._last_scan = -1e9
@@ -1553,7 +1379,7 @@ class TradingBot:
                 if qty <= 0:
                     continue
             limit_price = None
-            if self.cfg.mode == 'virtual' and self.cfg.strategy.get('bounded_entry_orders', False):
+            if self.cfg.is_real or self.cfg.strategy.get('bounded_entry_orders', True):
                 # Sizing/flow calls can take seconds. Never chase above the price
                 # used for sizing, and let the broker enforce the buy-price cap.
                 try:
@@ -1561,24 +1387,12 @@ class TradingBot:
                 except KISAPIError as exc:
                     self._handle_error(f'entry_recheck:{code}', exc)
                     continue
-                if fresh['trading_halt'] or fresh['price'] > quote['price']:
-                    status[code] = '주문 직전 가격 상승/거래정지로 보류'
+                sig, limit_price, why = recheck_limit(
+                    history, quote["price"], fresh, self.params, self.clock(), self.risk.open_time,
+                    extension_limit, self.volume_time_adjust, momentum=entry_kind == AI_MOMENTUM)
+                if limit_price is None:
+                    status[code] = why
                     continue
-                evaluator = evaluate_entry if entry_kind == 'ENTRY' else evaluate_ai_momentum_entry
-                fresh_sig = evaluator(history, fresh['open'], fresh['price'], fresh['volume'], self.params,
-                                      day_fraction(self.clock()) if self.volume_time_adjust else None)
-                if not fresh_sig.buy:
-                    status[code] = '주문 직전 신호 소멸'
-                    continue
-                target = breakout_target(fresh['open'], float(history[-1]['high']), float(history[-1]['low']), self.params.k)
-                if extension_limit > 0 and not guard_entry(EntrySignal(True,'',target,{}),fresh['price'],extension_limit).buy:
-                    status[code] = '주문 직전 추격 제한'
-                    continue
-                limit_price = math.floor(fresh['price']/krx_tick(fresh['price']))*krx_tick(fresh['price'])
-                if limit_price <= 0 or (entry_kind == 'ENTRY' and limit_price < fresh_sig.target_price):
-                    status[code] = '호가단위 내 유효 진입가 없음'
-                    continue
-                sig = fresh_sig
             d = sig.details
             reason = (f"{entry_kind} 기준가 {sig.target_price:,.0f} / 거래량 {d.get('volume_ratio', 0):.2f}x / "
                       f"RSI {d.get('rsi') or 0:.1f} / AI: {ai_dec.reason}")
@@ -1670,7 +1484,7 @@ def _configure_paper_validation(cfg, risk, recorder, fingerprint, clock):
 
 def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> TradingBot | None:
     cfg = load_config(config_path)
-    if cfg.is_real and (Path(__file__).resolve().parent / 'CANDIDATE-NOT-APPROVED.txt').exists():
+    if cfg.is_real:  # The research tree and its package are both unapproved.
         raise ConfigError('Unapproved runtime candidate: live execution is disabled pending acceptance review.')
     if not skip_confirm and not confirm_real_mode(cfg):
         return None

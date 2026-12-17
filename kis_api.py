@@ -851,12 +851,16 @@ class KISClient:
         if exchange != "KRX" and self.mode != "real":
             raise UnsupportedInModeError(f"{exchange} 주문은 모의투자에서 지원되지 않습니다(모의투자는 KRX 만).")
         order_type = order_type.upper()
+        if self.mode == "real" and side == "BUY" and order_type != "LIMIT":
+            raise InvalidOrderError("국내 실전 시장가 매수 금지")
         if order_type == "MARKET":
             ord_dvsn, unpr = "01", "0"
         elif order_type == "LIMIT":
             if (isinstance(price, bool) or not isinstance(price, (int, float))
                     or not math.isfinite(price) or price <= 0 or int(price) != price):
                 raise InvalidOrderError("국내 지정가 가격은 양의 유한한 정수 원 단위여야 합니다.")
+            if self.mode == "real" and side == "BUY" and price % krx_tick(price):
+                raise InvalidOrderError("지정가 호가 단위 오류")
             ord_dvsn, unpr = "00", str(int(price))
         else:
             raise InvalidOrderError(f"지원하지 않는 주문 유형: {order_type}")

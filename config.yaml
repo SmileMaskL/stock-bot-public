@@ -31,6 +31,7 @@ watchlist:
 - '247540'
 - 086520
 strategy:
+  bounded_entry_orders: true
   max_breakout_extension_pct: 1.0
   ma_short: 5
   ma_long: 20
@@ -58,7 +59,7 @@ risk:
   max_positions: 5
   fee_buffer_pct: 0.1
   order_timeout_sec: 120
-  manage_external_holdings: true
+  manage_external_holdings: false
 market:
   open_time: 09:00
   close_time: '15:20'

@@ -443,8 +443,9 @@ def test_entry_blocked_by_each_filter() -> None:
     down = list(reversed([dict(b) for b in bars]))
     for i, b in enumerate(down):
         b["date"] = f"2024{i:04d}"
-    assert not evaluate_entry(down, o, target * 1.001, 200_000, p).buy            # 역배열
-    assert not evaluate_entry(bars[:30], o, target * 1.001, 200_000, p).buy       # 데이터 부족
+    from dataclasses import replace
+    assert not evaluate_entry(down, o, target * 1.001, 200_000, replace(p, trend_price_ma=0)).buy            # 역배열
+    assert not evaluate_entry(bars[:p.min_history-1], o, target * 1.001, 200_000, p).buy       # 데이터 부족
 
 
 def test_exit_stop_loss() -> None:
@@ -617,7 +618,7 @@ def test_no_telegram_left() -> None:
 def test_backtest_runs_and_metrics() -> None:
     bars = uptrend_bars(150)
     for i in range(70, 150, 7):  # 주기적으로 거래량 급증 + 큰 양봉
-        bars[i]["volume"] = 400_000
+        bars[i-1]["volume"] = 400_000  # 전일 거래량만 확인
         bars[i]["high"] = bars[i]["open"] * 1.06
         bars[i]["close"] = bars[i]["open"] * 1.04
     res = backtest.run_backtest(bars, StrategyParams(rsi_min=0, rsi_max=100))
@@ -632,6 +633,7 @@ def test_backtest_stop_loss_path() -> None:
     """돌파 진입 후 음봉으로 급락 → 손절가에서 청산."""
     bars = uptrend_bars(80)
     last = bars[-1]
+    last["volume"] = 500_000
     o = last["close"]
     rng = last["high"] - last["low"]
     bars.append({"date": "29990101", "open": o, "high": o + rng * 0.6, "low": o * 0.95, "close": o * 0.96,
@@ -732,6 +734,9 @@ def make_bot(tmp_path: Path, client: FakeClient, watchlist=("005930",), now: dat
     cfg.raw["watchlist"] = list(watchlist)
     cfg.raw["strategy"]["rsi_min"] = 0
     cfg.raw["strategy"]["rsi_max"] = 100
+    # Historical fixtures exercise explicit virtual opt-in and market-order compatibility.
+    cfg.raw["risk"]["manage_external_holdings"] = True
+    cfg.raw["strategy"]["bounded_entry_orders"] = False
     cfg.raw["risk"].update(risk_over)
     rec = TradeRecorder(":memory:", tmp_path / "reports")
     risk = RiskManager(cfg.risk, cfg.market, rec, cfg.strategy)
@@ -2157,7 +2162,11 @@ def test_r3_partial_sell_does_not_drop_remaining_position(tmp_path: Path) -> Non
     client.holdings = [{"code": "005930", "name": "x", "qty": 100, "ord_psbl_qty": 50, "avg_price": 100,
                         "current_price": 97, "eval_pnl": 0, "eval_pnl_pct": 0}]
     bot, rec, clock = make_bot(tmp_path, client, watchlist=(), manage_external_holdings=False)
-    rec.upsert_position("005930", entry_date="20250602", avg_price=100, highest_price=100, partial_taken=False)
+    oid = rec.record_order(code="005930", side="BUY", qty=100, price=100, order_type="LIMIT",
+                           reason="ENTRY", status="FILLED", trade_date="20250602", odno="2")
+    rec.record_execution(order_id=oid, odno="2", code="005930", side="BUY", qty=100, price=100, trade_date="20250602")
+    rec.update_order(oid, filled_qty=100, avg_fill_price=100)
+    rec.reset_position("005930", entry_date="20250602", avg_price=100, qty=100)
     bot.run_once(clock())                                              # 매도가능 50주만 손절 매도
     assert ("005930", "SELL", 50) in client.placed
     clock.t += timedelta(seconds=20)
@@ -3473,7 +3482,7 @@ def test_trend_filter_or_current_price_above_ma() -> None:
     # 30일 하락 후 마지막 이틀 반등: 5일선 < 20일선 (역배열) 이지만 현재가는 20일선 위
     closes = [200 - i for i in range(30)] + [175, 176]
     bars = [{"open": c, "high": c + 1, "low": c - 1, "close": c, "volume": 1000} for c in closes]
-    strict = StrategyParams()                                    # trend_price_ma=0 → 정배열만
+    strict = StrategyParams(trend_price_ma=0)                    # trend_price_ma=0 → 정배열만
     p = replace(StrategyParams(ma_short=5, ma_long=20), trend_price_ma=20)
     assert strategy_mod.trend_filter(bars, replace(p, trend_price_ma=0), 190)[0] is False
     assert strategy_mod.trend_filter(bars, p, 190)[0] is True                # 현재가 190 > 20일선

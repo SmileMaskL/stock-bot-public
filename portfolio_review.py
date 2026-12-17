@@ -1,0 +1,176 @@
+"""Local, read-only portfolio study from the private archive. No broker or GitHub calls."""
+import argparse
+import csv
+import gzip
+import hashlib
+import io
+import json
+from dataclasses import dataclass, replace
+from datetime import date, time, timedelta
+from pathlib import Path
+import re
+
+import exchange_calendars as xc
+from cryptography.fernet import Fernet
+
+import portfolio_replay as study
+from config import load_config
+from strategy import StrategyParams
+
+
+@dataclass(frozen=True)
+class Candle:
+    t: time
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("incomplete or conflicting archive")
+
+
+def unique(pairs):
+    result = {}
+    for key,value in pairs:
+        require(key not in result)
+        result[key] = value
+    return result
+
+
+def load(raw):
+    return json.loads(raw,object_pairs_hook=unique)
+
+
+def prices(obs, day):
+    require(obs.get("reached_session_start") is True and obs.get("interrupted",False) is False)
+    result = []
+    for row in obs["rows"]:
+        stamp = row["stck_cntg_hour"]
+        require(re.fullmatch(r"[0-9]{4}00",stamp) and row["stck_bsop_date"] == day.replace("-",""))
+        values = [float(str(row[k])) for k in ("stck_oprc","stck_hgpr","stck_lwpr","stck_prpr","cntg_vol")]
+        require(all(v.is_integer() and v > 0 for v in values[:4]) and values[4].is_integer() and values[4] >= 0)
+        o,h,l,c,_ = values
+        require(l <= min(o,c) <= max(o,c) <= h)
+        result.append(Candle(time(int(stamp[:2]),int(stamp[2:4])), *values))
+    result.sort(key=lambda b:b.t)
+    require(len(result) == 391 and all(b.t == time(9+i//60,i%60) for i,b in enumerate(result)))
+    return result
+
+
+def decode(raw, key, day, symbols):
+    require(len(raw) <= 1500000)
+    with gzip.GzipFile(fileobj=io.BytesIO(key.decrypt(raw))) as zipped:
+        payload = zipped.read(20_000_001)
+    require(len(payload) <= 20_000_000)
+    data = load(payload)
+    require(data["mode"] == "minute" and type(data["schema"]) is int and data["schema"] == 1
+            and data["environment"] == "virtual" and data["exchange"] == "KRX" and data["date"] == day
+            and sorted(data["universe"]) == sorted(symbols))
+    observations = {}
+    for obs in data["observations"]:
+        code = obs["symbol"]
+        require(code in symbols and code not in observations)
+        observations[code] = prices(obs,day)
+    return observations
+
+
+def past_bars(source, day, calendar, params):
+    end = date.fromisoformat(day)
+    start = end - timedelta(days=int(max(params.min_history,60)*1.6)+30)
+    expected = [v.strftime("%Y%m%d") for v in calendar.sessions_in_range(start, end)]
+    require(expected and expected[-1] == end.strftime("%Y%m%d"))
+    with source.open(encoding="utf-8-sig",newline="") as handle:
+        reader = csv.DictReader(handle)
+        require(reader.fieldnames == ["date","open","high","low","close","volume"])
+        history = [dict(date=row["date"],**{k:float(row[k]) for k in reader.fieldnames[1:]})
+                   for row in reader if expected[0] <= row["date"] < expected[-1]]
+    require([row["date"] for row in history] == expected[:-1])
+    return history
+
+
+def read_sessions(root, bundles, key, symbols, params):
+    """Never execute downloaded code. Bind local ciphertext to the archive's SHA-256 list."""
+    archive = load((root/"archive.json").read_bytes())
+    summary = load((root/"summary.json").read_bytes())
+    calendar = xc.get_calendar("XKRX")
+    symbols = sorted(symbols)
+    require(symbols and len(set(symbols)) == len(symbols)
+            and all(re.fullmatch(r"[0-9]{6}",s) for s in symbols))
+    require(archive["end"] == summary["through"].replace("-",""))
+    days = sorted(summary["days"])
+    require(days and days[-1] == summary["through"])
+    require(days == [v.strftime("%Y-%m-%d") for v in calendar.sessions_in_range(days[0],days[-1])])
+    require(all(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}/minute-[0-9]+-[0-9]+\.json\.gz\.enc",n)
+                and n[:10] in days for n in archive["bundles"]))
+    inputs = {f.relative_to(bundles).as_posix() for f in bundles.glob("*/minute-*.json.gz.enc")
+              if days[0] <= f.parent.name <= days[-1]}
+    require(inputs == set(archive["bundles"]))
+    sessions,excluded = {},[]
+    for day in days:
+        info = summary["days"][day]
+        subset = {name:h for name,h in archive["bundles"].items() if name[:10] == day}
+        for name,digest in subset.items():
+            source = bundles/name
+            require(not source.is_symlink() and source.stat().st_size <= 1500000
+                    and hashlib.sha256(source.read_bytes()).hexdigest() == digest)
+        if info["status"] != "완전" or info["complete"] != len(symbols) or info["missing_minutes"]:
+            excluded.append(day)
+            continue
+        require(subset and archive["complete"][day] == {"inputs":subset,"result":info})
+        combined = {}
+        for name,digest in subset.items():
+            raw = (bundles/name).read_bytes()
+            require(hashlib.sha256(raw).hexdigest() == digest)
+            for code,rows in decode(raw,key,day,symbols).items():
+                require(code not in combined or combined[code] == rows)
+                combined[code] = rows
+        require(sorted(combined) == symbols)
+        data = {s:(combined[s],past_bars(root/"daily"/(s+".csv"),day,calendar,params)) for s in symbols}
+        study.validate(day,data,params,None)
+        sessions[day] = data
+    require(sessions)
+    return sessions,excluded
+
+
+def run(root,bundles,key_file):
+    cfg = load_config()
+    s = cfg.strategy
+    require(cfg.mode == "virtual" and cfg.market["open_time"] == "09:00"
+            and s["volume_time_adjust"] is True and s["max_entries_per_code_per_day"] == 1
+            and s["bounded_entry_orders"] is True)
+    p = StrategyParams.from_dict(s)
+    sessions,excluded = read_sessions(root,bundles,Fernet(key_file.read_bytes().strip()),cfg.watchlist,p)
+    result = {"complete":len(sessions),"excluded":len(excluded),"live_approved":False,
+              "scope":"technical_only_fixed_universe_assumed_costs",
+              "daily_input_digest":hashlib.sha256(b"".join(
+                  hashlib.sha256((root/"daily"/(code+".csv")).read_bytes()).digest()
+                  for code in sorted(cfg.watchlist))).hexdigest()}
+    for label,limits in (("capped",study.Limits(max_positions=1,max_entries=1,entry_cap=50_000)),
+                         ("profile",study.Limits())):
+        limits = replace(limits,chase_pct=s["max_breakout_extension_pct"])
+        rows = study.compare(sessions,p,limits)
+        # Never bridge gaps or suppress a later uninterrupted evidence period.
+        tail = {d:v for d,v in sessions.items() if not excluded or d > excluded[-1]}
+        validation = study.walk_forward(tail,p,risk=limits)
+        validation["continuous_sessions"] = len(tail)
+        if excluded:
+            validation["blockers"].append("archive_gap_before_validation_tail")
+        result[label] = {"models":{k:{n:v for n,v in r.items() if n not in ("completed","daily")}
+                                   for k,r in rows.items()},"validation":validation}
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive",required=True,type=Path)
+    parser.add_argument("--bundles",required=True,type=Path)
+    parser.add_argument("--key-file",required=True,type=Path)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(run(args.archive,args.bundles,args.key_file),allow_nan=False,indent=2))
+    except Exception:
+        parser.exit(2,"Portfolio study withheld. Check encrypted inputs, history and session coverage.\n")

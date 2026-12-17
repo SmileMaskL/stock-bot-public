@@ -1,5 +1,6 @@
 """Record initialized capabilities, never mistake configuration for successful use."""
 import json
+import hashlib
 import os
 import re
 
@@ -24,10 +25,22 @@ def github_execution_binding(source_commit, env):
     return {'github_run_id':int(run),'github_run_attempt':int(attempt),'active_segment':segment}
 
 
+def config_digest(cfg):
+    """Do not persist local paths, credentials or clear-text settings."""
+    stable = {k: v for k,v in cfg.raw.items() if k not in ("paths","document")}
+    stable["MODE"] = cfg.mode
+    if "api" in stable:
+        stable["api"] = {k:v for k,v in stable["api"].items() if k != "token_cache_file"}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, allow_nan=False,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
 def record_runtime_evidence(bot, source_commit, observed_at):
     evidence={
         'schema':1,'observed_at':observed_at.isoformat(),'source_commit':source_commit,
         'mode':bot.cfg.mode,
+        'effective_config_sha256':config_digest(bot.cfg),
+        'ai_enabled':bot.cfg.raw.get("ai",{}).get("enabled") is True,
         'news_selection_configured':bool(bot.cfg.raw.get('news_selection',{}).get('enabled')),
         'macro_news_initialized':getattr(bot,'market_news',None) is not None,
         'dart_initialized':getattr(bot,'dart',None) is not None,
@@ -41,5 +54,13 @@ def record_runtime_evidence(bot, source_commit, observed_at):
         'meaning':'Initialization evidence only; inspect dated observations and fills for actual operation.',
         **github_execution_binding(source_commit,os.environ),
     }
+    if evidence["github_run_id"] is not None:
+        key = "runtime_config:v1:{github_run_id}:{github_run_attempt}:{active_segment}".format(**evidence)
+        record = {k:evidence[k] for k in ("source_commit","mode","ai_enabled","effective_config_sha256")}
+        encoded = json.dumps(record,sort_keys=True)
+        prior = bot.db.get_meta(key)
+        if prior and prior != encoded:
+            raise RuntimeError("Runtime configuration changed within a segment")
+        bot.db.set_meta(key,encoded)
     bot.db.set_meta('runtime_features_v1',json.dumps(evidence,ensure_ascii=False))
     return evidence
