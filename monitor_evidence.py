@@ -96,6 +96,42 @@ def _positive(price):
     return type(price) in (int, float) and math.isfinite(price) and price > 0
 
 
+MISSING = {'morning_session_not_started', 'afternoon_session_not_started', 'daily_session_not_completed'}
+
+
+def confirmed_pause(db, meta, workflow, receipt, state_sha, now):
+    """A manually paused, closed ledger must match an explicit private receipt."""
+    try:
+        last = meta['last_completed_session']
+        day = last['trade_date']
+        end = _stamp(last['finished_at'])
+        disabled = _stamp(workflow['updated_at'])
+        if not (workflow['state']=='disabled_manually' and workflow['path']==PAPER_PATH
+                and workflow['name']=='Domestic paper validation'
+                and type(workflow['id']) is int and workflow['id']>0
+                and type(receipt.get('workflow_id')) is int
+                and re.fullmatch('[a-f0-9]{40}', state_sha)
+                and receipt=={'workflow_id':workflow['id'],'disabled_at':workflow['updated_at'],
+                              'checkpoint':state_sha,'purpose':'closed-paper-monitoring'}
+                and meta['owner']=='github' and meta['dirty'] is False
+                and meta['active_run'] is None and meta['active_segment'] is None
+                and meta['last_audit_ok'] is True and meta['last_audit_date']==day
+                and meta['retention_ok'] is True and meta['fill_alert_queue_ok'] is True
+                and last['segment']=='pm' and meta['completed'].count(day+':pm')==1
+                and end.date().isoformat()==day and end.hour*60+end.minute>=15*60+45
+                and end<=disabled<=now and end.date()<now.astimezone(KST).date()):
+            return False
+        if db.execute("SELECT 1 FROM orders WHERE status NOT IN ('FILLED','CANCELLED','EXPIRED','REJECTED') LIMIT 1").fetchone():
+            return False
+        if db.execute("SELECT 1 FROM positions WHERE qty IS NULL OR qty!=0 LIMIT 1").fetchone():
+            return False
+        balance = db.execute('SELECT trade_date,holdings_json FROM balances ORDER BY id DESC LIMIT 1').fetchone()
+        import json
+        return bool(balance and balance[0]==day.replace('-','') and json.loads(balance[1])==[])
+    except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
 def ledger_alerts(db, now):
     """Detect journal/receipt discrepancies without trusting any free-form text."""
     try:

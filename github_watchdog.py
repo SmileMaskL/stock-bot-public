@@ -11,8 +11,8 @@ from zoneinfo import ZoneInfo
 from urllib.request import Request, urlopen
 from contextlib import closing
 from github_paper_runner import git, unpack_state, PUBLIC_REPO, STATE_REPO
-from monitor_evidence import ledger_alerts, matching_owner, replaced_schedule
-from monitor_notice import alarm, ssh_identity
+from monitor_evidence import MISSING, confirmed_pause, ledger_alerts, matching_owner, replaced_schedule
+from monitor_notice import BRANCH, alarm, ssh_identity
 
 KST=ZoneInfo('Asia/Seoul')
 BAD={'failure','cancelled','timed_out','action_required','startup_failure','stale'}
@@ -288,6 +288,21 @@ def inspect_private(now, heartbeat_close=time(15,20), *, duplicate=None):
                       active_started_at=started_at)
         if reconciliation_error:
             issues.append('private_reconciliation_error')
+        # Never waive an interrupted, dirty, stale, failed or ambiguous session.
+        # Manual disablement alone is not an approval. Any state change breaks
+        # the receipt, as does reactivation or a later disable operation.
+        if len(issues)==1 and issues[0] in MISSING and not unsettled:
+            workflow=api('actions/workflows/paper.yml')
+            if workflow.get('state')=='disabled_manually':
+                folder=base/'monitor-proof'
+                git(base,'clone','--depth','1','--single-branch','--branch',BRANCH,
+                    f'git@github.com:{STATE_REPO}.git',str(folder))
+                proof=folder/'pause.json'
+                if proof.is_file() and not proof.is_symlink() and proof.stat().st_size<=512:
+                    revision=git(state,'rev-parse','HEAD').decode('ascii').strip()
+                    if confirmed_pause(db,meta,workflow,json.loads(proof.read_text('utf-8')),revision,now):
+                        print('Monitoring: authorized pause and closed checkpoint verified.')
+                        return []
         if issues==['trading_heartbeat_stale'] and not queue_diagnostics.get('cursor_ahead'):
             if protected_idle_checkpoint(db,meta,now,checkpoint_at,started_at):
                 return [PROTECTED_IDLE_CHECKPOINT]

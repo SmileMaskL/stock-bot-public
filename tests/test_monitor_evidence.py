@@ -216,3 +216,40 @@ def test_private_route_and_minimum_data(monkeypatch,tmp_path):
     monkeypatch.setenv('GITHUB_REF','refs/heads/other')
     assert not notice.enqueue(['private_runtime_errors_detected'])
     assert len(pushes)==1
+
+
+@pytest.mark.parametrize('change',[
+    'ok','re-enabled','different-receipt','new-state','missing','changed-time','dirty',
+    'failed-audit','unresolved','open-position','broker-position','same-day','no-balance',
+    'wrong-workflow','midday','wrong-close'])
+def test_only_receipted_clean_pause_waives_a_missing_session(ledger,change):
+    day='2026-02-09'
+    last=dict(segment='pm',trade_date=day,finished_at=day+'T15:51:00+09:00')
+    meta=dict(owner='github',dirty=False,active_run=None,active_segment=None,last_completed_session=last,
+              last_audit_date=day,last_audit_ok=True,retention_ok=True,fill_alert_queue_ok=True,completed=[day+':pm'])
+    wf=dict(id=43,path=ev.PAPER_PATH,name='Domestic paper validation',state='disabled_manually',
+            updated_at=day+'T17:28:00+09:00')
+    proof=dict(workflow_id=43,disabled_at=wf['updated_at'],checkpoint=SHA,purpose='closed-paper-monitoring')
+    checkpoint,now=SHA,NOW
+    # TradeRecorder adds qty in its database migration.
+    ledger.execute('ALTER TABLE positions ADD COLUMN qty INTEGER')
+    if change!='unresolved':
+        ledger.execute("UPDATE orders SET status='CANCELLED'")
+    if change!='no-balance':
+        ledger.execute("""INSERT INTO balances(ts,trade_date,cash,total_equity,holdings_json)
+            VALUES(?,'20260209',100,100,?)""",(last['finished_at'],'[{}]' if change=='broker-position' else '[]'))
+    if change=='open-position':
+        ledger.execute("""INSERT INTO positions(code,entry_date,avg_price,highest_price,qty)
+            VALUES('000001','20260209',100,100,1)""")
+    if change=='new-state': checkpoint='a'*40
+    if change=='wrong-workflow': wf['id']=44
+    if change=='re-enabled': wf['state']='active'
+    if change=='changed-time': wf['updated_at']=stamp(-500)
+    if change=='different-receipt': proof['purpose']='pending'
+    if change=='missing': proof={}
+    if change=='failed-audit': meta['last_audit_ok']=False
+    if change=='dirty': meta['dirty']=True
+    if change=='midday': last['segment']='am'
+    if change=='wrong-close': meta['last_audit_date']='2026-02-01'
+    if change=='same-day': now=datetime(2026,2,9,19,tzinfo=w.KST)
+    assert ev.confirmed_pause(ledger,meta,wf,proof,checkpoint,now) is (change=='ok')
