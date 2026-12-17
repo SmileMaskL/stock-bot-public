@@ -8,7 +8,7 @@
 
 ```powershell
 python -B portfolio_review.py --archive $archiveDirectory --bundles $encryptedDataDirectory --key-file $localKeyPath
-python -B -m pytest -q tests/test_portfolio_replay.py tests/test_portfolio_review.py tests/test_inventory_boundary.py
+python -B -m pytest -q tests/test_portfolio_replay.py tests/test_portfolio_review.py tests/test_inventory_boundary.py tests/test_private_comparison.py
 ```
 
 * 분봉 복호화와 계산은 메모리에서 한다. 일봉은 거래일 이전 자료만 쓰고 달력과 비교한다. 암호화 파일의 지문과 원본 목록이 다르거나 중복 시세가 충돌하면 계산을 보류한다. 입력 파일 무결성은 발급처 인증과 별도다.
@@ -53,3 +53,47 @@ python -B -m pytest -q tests/test_portfolio_replay.py tests/test_portfolio_revie
 * manifest의 키는 거래일이고 각 값은 `index`가 KOSPI200, `source`가 `https://data.krx.co.kr/`, `effective`가 해당 거래일, `known_on`이 전날까지의 최초 확인일, `sha256`이 원본 파일의 소문자 SHA-256 지문인 객체다.
 * `--observations`는 별도 비공개 사본에서 `filter_stage:v1:`로 시작하는 meta 값들을 JSON 객체로 파싱한 배열이다. 매수 제안 시점까지 직전 60초에 남은 같은 설정·날짜·종목의 관측 한 건만 대조한다. 중복, 미관측 및 자료 부족을 분리한다. 후보 단계는 주문 접수나 체결을 증명하지 않는다. 보호정지 등으로 탐색하지 않은 시점은 자료가 없다. 이 비교는 모형 수익이나 합격 여부를 수정하지 않는다.
 * 운영과의 동등성, 실제 비용, 정식 등록은 별도 검토 대상이다. 사전 검사 결과, 이 브랜치 및 검토용 PR은 운영 반영이나 실전 매매 권한을 부여하지 않는다.
+
+## 손실 목표와 합격 판단
+
+하루 손실과 고점 대비 낙폭 목표는 각각 0.5%다. 기존 0.35% 보호정지선까지 남은 금액 중 최대 90%만 사용한다. 보유분은 현재 평가액에서 예상 청산 금액을 뺀 손실을 먼저 예약한다. 부분 체결의 미체결분은 별도로 계산한다. 매도 대기 중인 주식은 여유 자금으로 인정하지 않는다. 잔고 대사가 되지 않거나 60초를 넘은 잔고, 불명확한 주문이 있으면 새 매수를 보류한다.
+
+처음 두 자리를 비워 두고 한 종목당 3.6% 손실을 가정하면 첫 주문의 계산상 한도는 4.375%다. 두 번째 주문은 남은 여유와 종목별 상한, 주 단위 반올림을 반영하므로 수량이 다를 수 있다. 매수 직전 DB 트랜잭션에서 위험을 예약하고 전송 직전 다시 확인한다. 이미 별도로 제한된 모의 승인 구간에는 기존 전용 한도를 유지한다. 큰 가격 공백이나 매도 지연이 발생하면 목표 손실을 넘을 수 있다.
+
+* `primary_cost_review`는 발급처와 정산 내역을 확인할 때까지 미측정이다. 순이익 합계를 손실 절댓값 합계로 나눈 PF의 기준은 1.3이다. 손실 표본이 없으면 PF를 계산하지 않는다.
+* `cost_scenarios`에 기본 가정, 수수료와 슬리피지 2배 가정, 보수적 가정을 각각 기록한다. 2배 시험에서는 세율을 유지한다. PF 1.0 민감도 결과는 참고용이다. 기존 통계 검사와 200건 요건은 그대로 유지한다.
+* `universe_review`에서 날짜별 종목 수와 생존 편향 가능성을 확인한다. [KRX 지수구성종목](https://data.krx.co.kr/contents/MDC/STAT/standard/MDCSTAT006.jsp)의 조회 대상일은 그 자료를 처음 확인한 날과 구별한다. 각 날짜의 구성 종목 200개와 상장폐지 종목을 포함한 시세가 없으면 전체 지수 검증으로 해석하지 않는다.
+
+## 모의 주문과 분봉 대조
+
+분석 입력과 키는 로컬의 비공개 경로에 둔다. 복호화한 원장은 메모리에서만 확인한다. 원장 대조가 포함된 결과는 Git 작업 폴더 밖에 새 암호화 파일로만 저장한다.
+
+```powershell
+python -B portfolio_review.py --archive $archiveDirectory --bundles $encryptedDataDirectory --key-file $localKeyPath --paper-ledger $paperLedger --period $periodDigest --source $expectedCommit --encrypted-output $newReport
+```
+
+계좌 지문, 대회 식별자, 주문 당시 소스 커밋과 설정 지문이 모두 일치해야 새 후보의 비교에 사용한다. 대회 식별자는 별도로 승인된 기간의 64자리 지문이며 기존 기록에 임의로 소급 입력하지 않는다. 주문별로 한국시간의 같은 분에 같은 종목·방향이 단 한 건씩 있을 때만 주문 수량, 한도, 체결 수량·가격, 청산 사유의 차이를 계산한다. 분할 체결은 한 주문으로 합친다. DB 기록 시간은 증권사 체결 시각과 다를 수 있다.
+
+보호정지 기록이 있는 날의 모형 전용 주문, 비교 불가, 다른 버전, 미확정 주문, 복수 후보를 구분한다. 보호정지 기록만으로 해당 분에 주문이 거절됐다고 단정하지 않는다. 필터 기록은 같은 버전과 기간의 제안 직전 60초까지만 사용하며 데이터 부재를 통과로 간주하지 않는다. 기술적 조건으로 재현한 결과로 실제 필터를 바꾸지 않는다.
+
+### 비용 원본이 있을 때
+
+위 명령에 `--settlement $settlementFile --settlement-sha256 $expectedDigest`를 함께 추가한다. 원본은 보관하고, 필요한 경우 비공개 사본을 다음 순서로 정규화한다. 이것은 내부 대조용 CSV 규격이다. 증권사에서 이 규격을 제공하거나 서명한 것으로 보지 않는다.
+
+```text
+계좌지문,주문일,주문번호,종목코드,매매구분,총체결수량,총체결금액,수수료,세금,통화,정산확정
+```
+
+UTF-8 또는 CP949를 사용한다. 날짜는 YYYYMMDD, 매매구분은 매수 또는 매도, 통화는 KRW, 정산확정은 확정으로 표시한다. 계좌번호를 입력하지 않는다. 주문번호의 앞자리 0을 유지하고, 금액은 원 단위 정수로 적는다. 누락된 수수료나 세금을 0으로 채우지 않는다. 일별 매수·매도 금액 및 비용까지 대조된 주문에만 비용을 한 번 적용한다. 파일 지문은 파일이 달라졌는지를 검사할 뿐 발급처나 정산 확정을 인증하지 않는다. 실제 체결이 없으면 비용 차감 수익률도 미측정이다.
+
+## 재시작 및 대회 종료
+
+1. 잔고 불일치 알림을 받으면 계좌 관리자가 즉시 증권사 잔고, 당일 주문·체결과 미체결, 봇 주문번호를 비교한다. 15시 15분까지 해결되지 않으면 자동 청산이 보장되지 않으므로 증권사 화면에서 잔여 수량과 중복 주문 여부를 직접 확인한다. 정지나 장부를 초기화하지 않는다.
+2. 모의 실행의 정상 잔고 관측은 계좌, 대회, 소스 버전, 설정, 당일 체결과 함께 SQLite에 보관한다. 같은 날 30분 이내라도 새 잔고와 수동 매도 증빙을 확인한 뒤에만 앞서 설명한 비상 청산 예외를 검토한다. 소스 버전을 알 수 없거나 관측이 손상됐으면 예외를 허용하지 않는다.
+3. 대회 종료 후에만 아래 오프라인 절차로 빈 연구 원장을 준비할 수 있다. 종료 전 백업과 마지막 거래일의 최종 백업이 모두 필요하다. 이전 체결·주문 내역 보존, 마감 세션, 잔고, 알림 처리 위치와 감사 결과를 대조한다. 최종 백업 검증과 별도로 실제 대회 갱신 여부를 확인해야 한다.
+
+```powershell
+python -B contest_isolation.py --baseline $earlierEncryptedBackup --closing $finalEncryptedBackup --old-key $oldKeyFile --new-key $distinctKeyFile --request $privateRequest --output $newEncryptedFile
+```
+
+요청 JSON에는 `mode` 값 virtual, `scope` 계좌 지문, `start`와 `end`의 ISO 날짜, 양의 정수 `opening_equity_krw`, `orders_enabled` 값 false, `approval_id` 값 null만 둔다. 계좌를 재사용해도 새 키와 새 기간을 요구한다. 이전 계좌의 수익률, 주문, 승인, 인증 정보를 복사하지 않는다. 준비한 빈 DB는 실행 차단 상태다. 이 도구에는 운영 활성화, 외부 호출, 보호정지 해제 기능이 없다.

@@ -31,7 +31,8 @@ from trade_insights import TradeInsights
 from ai_accuracy import AIAccuracy
 from dart import DisclosureMonitor, valid_dart_key
 from realtime import RealtimeFeed
-from inventory_guard import URGENT, SellPermit, verified_remainder
+from inventory_guard import (URGENT, SellPermit, verified_remainder, record_normal,
+                             invalidate_observation, restore_normal)
 from order_service import (OrderContext, submit, ReconciliationStatePersistenceError, TEST_ORDER, AI_MOMENTUM,
                            SUBMITTED, UNCERTAIN, REJECTED, SKIPPED)
 from entry_guard import guard_entry, recheck_limit
@@ -490,6 +491,7 @@ class TradingBot:
     # 잔고 / 포지션 동기화
     # ==================================================================
     def _sync_balance(self, trade_date: str) -> dict[str, Any]:
+        self.risk.observe_portfolio(trade_date, None, healthy=False)
         bal = self.client.get_balance()
         sig = (round(bal["cash"]), tuple(sorted((h["code"], h["qty"]) for h in bal["holdings"])))
         mono = _time.monotonic()
@@ -526,6 +528,7 @@ class TradingBot:
                         or self.db.get_meta(self._reduction_key(code,state)) is not None):
                     if not actual or actual >= owned or owned != state["qty"]:
                         self._matched_inventory.pop(code,None)
+                        invalidate_observation(self.db,trade_date,code)
                     conflicts.add(code)
                 elif not owned and code not in pending and self._stale(state, 120):
                     self.db.delete_position(code)
@@ -534,7 +537,19 @@ class TradingBot:
                       and state["entry_date"] == trade_date and not self._identity_blocked_orders
                       and held[code]["ord_psbl_qty"] == owned
                       and held[code]["avg_price"] == state["avg_price"]):
-                    self._matched_inventory[code] = (owned, state["avg_price"], self.clock())
+                    stamp = self.clock()
+                    self._matched_inventory[code] = (owned, state["avg_price"], stamp)
+                    if self.account_fp:
+                        try:
+                            record_normal(self.db,self.cfg,self.account_fp,trade_date,code,
+                                          owned,state["avg_price"],stamp)
+                        except Exception as exc:
+                            self._matched_inventory.pop(code,None)
+                            self._handle_error("inventory_snapshot",exc)
+                            conflicts.add(code)
+                else:
+                    self._matched_inventory.pop(code,None)
+                    invalidate_observation(self.db,trade_date,code)
             conflicts.update(c for c in held if self.db.get_position(c) is None)
             self._inventory_conflict = bool(conflicts)
             # A quantity mismatch during a known pending fill is expected briefly.
@@ -554,6 +569,9 @@ class TradingBot:
                        and self._fatal_reconciliation_error is None
                        and self.feed is not None and self.feed.connected)
             self.risk.capital.observe_snapshot(trade_date, bal, reconciled=healthy, now=self.clock())
+        self.risk.observe_portfolio(trade_date,bal,healthy=(
+            self._reconcile_ok and not self._inventory_conflict and not self._unsynced
+            and not self._identity_blocked_orders and self._fatal_reconciliation_error is None))
         return bal
 
     def _sync_opted_in_virtual_holdings(self, held, pending, trade_date):
@@ -1092,6 +1110,11 @@ class TradingBot:
                 return blocked
             return SellPermit(cap, unchanged)
         match = self._matched_inventory.get(code)
+        if self.db.get_meta(key) is not None:
+            return blocked
+        if self.account_fp:
+            match = restore_normal(self.db,self.cfg,self.account_fp,day,code,owned,
+                                   state["avg_price"],self.clock())
         if (self.cfg.mode != "virtual" or getattr(self.client,"mode",None) != "virtual"
                 or not self._reconcile_ok or self._identity_blocked_orders or code in self._unsynced
                 or not match or match[:2] != (owned,state["avg_price"]) or day != state["entry_date"]

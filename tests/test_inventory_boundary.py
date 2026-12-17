@@ -18,7 +18,7 @@ DAY = "20250602"
 CODE = "005930"
 
 
-def isolated(tmp_path):
+def isolated(tmp_path, *, on_disk=False):
     cfg = config.load_config()
     cfg.raw["watchlist"] = [CODE]
     cfg.strategy.update(rsi_min=0,rsi_max=100)
@@ -28,7 +28,7 @@ def isolated(tmp_path):
     price = client.quote["price"]
     tick = kis_api.krx_tick(price)
     client.quote["price"] = math.ceil(price / tick)*tick
-    rec = TradeRecorder(":memory:", tmp_path/"reports")
+    rec = TradeRecorder(tmp_path/"test.db" if on_disk else ":memory:", tmp_path/"reports")
     clock = Clock(MONDAY_10)
     bot = main.TradingBot(cfg,client,rec,Notifier(rec,clock=clock),
                           RiskManager(cfg.risk,cfg.market,rec,cfg.strategy),clock=clock)
@@ -319,3 +319,115 @@ def test_unresolved_shortage_cannot_mark_daily_final(tmp_path,monkeypatch):
     bot._sync_balance(DAY)
     bot._maybe_daily_report(DAY)
     assert not db.get_daily_state(DAY)["report_done"]
+
+
+def test_reserved_exposure_blocks_extra_buy_across_pending_and_uncertain_orders(tmp_path):
+    bot,db,c = isolated(tmp_path)
+    bal=bot._sync_balance(DAY)
+    equity=bal["total_equity"]
+    bot.risk.init_day(DAY,equity)
+    assert not bot.risk.check_daily_loss(DAY,equity)
+    def budget():
+        return bot.risk.portfolio_limit(DAY,equity,code=CODE)
+    assert budget()==pytest.approx(437500)
+    oid=db.record_order(code="111111",side="BUY",qty=48,price=10000,order_type="LIMIT",
+                        reason="ENTRY",status="PENDING_SUBMIT",trade_date=DAY)
+    assert 0<budget()<400000
+    assert bot.risk.portfolio_limit(DAY,equity,code="111111")==0
+    db.update_order(oid,status="UNCERTAIN")
+    assert budget()==0
+    assert bot._place(DAY,CODE,"BUY",1,10000,"ENTRY",limit_price=10000)=="SKIPPED"
+    assert not c.placed
+    db.update_order(oid,status="REJECTED")
+    assert budget()==pytest.approx(437500)
+
+
+def test_portfolio_held_and_partially_filled_not_charged_twice(tmp_path):
+    bot,db,c=isolated(tmp_path)
+    oid=seed(db,2)
+    c.holdings=[holding(2,price=10000)]
+    db.update_order(oid,status="PARTIAL")
+    db._exec("UPDATE orders SET qty=45 WHERE id=?",(oid,))
+    bal=bot._sync_balance(DAY)
+    equity=bal["total_equity"]
+    bot.risk.init_day(DAY,equity)
+    bot.risk.check_daily_loss(DAY,equity)
+    limit=bot.risk.portfolio_limit(DAY,equity,code="111111")
+    risk_used=2*(10000-9800*.99)+43*10000*.036
+    assert limit==pytest.approx(min(equity*.05,(equity*.0035*.9-risk_used)/.036))
+    assert bot.risk.portfolio_limit(DAY,equity,code=CODE)==0
+
+
+@pytest.mark.parametrize("drift",["other","expire","resize","change_account","change_code","cancel"])
+def test_change_after_intent_stops_buy_at_dispatch(tmp_path,drift):
+    bot,db,c=isolated(tmp_path)
+    bal=bot._sync_balance(DAY)
+    bot.risk.init_day(DAY,bal["total_equity"])
+    bot.risk.check_daily_loss(DAY,bal["total_equity"])
+    def place(*args,**kwargs):
+        if drift=="other":
+            db.record_order(code="111111",side="BUY",qty=1,price=10000,order_type="LIMIT",
+                            reason="ENTRY",status="UNCERTAIN",trade_date=DAY)
+        elif drift=="expire": bot.risk._portfolio=None
+        elif drift=="resize": db._exec("UPDATE orders SET qty=2")
+        elif drift=="change_account": db.set_meta("account","d"*16)
+        elif drift=="change_code": db._exec("UPDATE orders SET code='111111'")
+        else: db.update_order(1,status="CANCELLED")
+        assert kwargs["guard"]() is False
+        raise kis_api.InvalidOrderError("risk changed")
+    c.place_order=place
+    assert bot._place(DAY,CODE,"BUY",1,10000,"ENTRY",limit_price=10000)=="REJECTED"
+    assert not c.placed
+
+
+@pytest.mark.parametrize("case",["ok","config","commit","account","stale","corrupt","future","drift",
+                                  "balance","pending","other_buy","period","missing_proof"])
+def test_restart_rechecks_broker_and_same_scope(tmp_path,monkeypatch,case):
+    from inventory_guard import observation_key
+    from datetime import timedelta
+    bot,db,c = isolated(tmp_path,on_disk=True)
+    c.mode="virtual"
+    db.bind_account("a"*16)
+    bot.account_fp="a"*16
+    monkeypatch.setenv("GITHUB_SHA","b"*40)
+    monkeypatch.setattr(db,"recent_fill_codes",lambda *a:set())
+    seed(db,3)
+    c.holdings=[holding(3,10000)]
+    bot._sync_balance(DAY)
+    key=observation_key(DAY,CODE)
+    assert db.get_meta(key)
+    # Close the file and reopen it with fresh bot state.
+    db.close()
+    db = TradeRecorder(tmp_path/"test.db",tmp_path/"reports")
+    db.bind_account(bot.account_fp)
+    monkeypatch.setattr(db,"recent_fill_codes",lambda *a:set())
+    clock=Clock(MONDAY_10+timedelta(minutes=8))
+    restart=main.TradingBot(bot.cfg,c,db,Notifier(db,clock=clock),
+        RiskManager(bot.cfg.risk,bot.cfg.market,db,bot.cfg.strategy),clock=clock)
+    restart.account_fp=bot.account_fp
+    assert not restart._matched_inventory
+    c.holdings=[holding(2)]
+    c.orders=[dict(odno=n,order_date=DAY,code=CODE,side=side,order_time=t,
+                   ord_qty=q,filled_qty=q,avg_price=p,remaining_qty=0,rejected_qty=0,cancelled=False)
+              for n,side,t,q,p in (("100","BUY","095000",3,10000),("101","SELL","100300",1,9800))]
+    if case=="config":restart.cfg.strategy["k"] += .01
+    if case=="commit":monkeypatch.setenv("GITHUB_SHA","c"*40)
+    if case=="account":restart.account_fp="f"*16
+    if case=="stale":clock.t+=timedelta(minutes=35)
+    if case=="future":clock.t-=timedelta(minutes=12)
+    if case=="corrupt":db.set_meta(key,"{")
+    if case=="drift":db._exec("UPDATE executions SET reason='changed'")
+    if case=="period":db.set_meta("contest_period_v1","d"*64)
+    if case=="pending":db.record_order(code=CODE,side="SELL",qty=1,price=9800,order_type="MARKET",
+            reason="STOP_LOSS",status="UNCERTAIN",trade_date=DAY)
+    if case=="other_buy":c.orders.append(dict(c.orders[0],odno="102"))
+    if case=="missing_proof":c.orders.pop()
+    bal=restart._sync_balance(DAY)
+    if case=="balance":c.holdings=[holding(1)]
+    restart._manage_positions(clock(),DAY,bal)
+    assert c.placed==([(CODE,"SELL",2)] if case=="ok" else [])
+    assert db.owned_shares(CODE,DAY)==3 and restart._inventory_conflict
+    if case=="ok":
+        assert db.get_meta("manual_reduction_review:"+DAY+":"+CODE)=="review_required"
+        assert db.get_meta("order_context:v1:2")
+    db.close()

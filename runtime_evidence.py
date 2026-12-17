@@ -77,7 +77,10 @@ def record_filter_stage(db, cfg, observed, trade_date, code, stage, *, news_id=N
         raise ValueError("Invalid observation")
     stamp = observed.isoformat(timespec="microseconds")
     key = "filter_stage:v1:"+trade_date+":"+code+":"+stamp
+    source = os.getenv("GITHUB_SHA","")
     payload = {"code":code,"at":stamp,"stage":stage,"config":config_digest(cfg),
+               "source":source if re.fullmatch("[0-9a-f]{40}",source) else None,
+               "period":db.get_meta("contest_period_v1"),
                "ai_enabled":cfg.ai["enabled"], "dart_checked":dart_checked,
                "news_id_hash":hashlib.sha256(str(news_id).encode()).hexdigest() if news_id else None,
                "factor":factor}
@@ -88,3 +91,18 @@ def record_filter_stage(db, cfg, observed, trade_date, code, stage, *, news_id=N
             db.set_meta(key,text)
         elif previous != text:
             raise ValueError("Ambiguous filter observation")
+
+
+def bind_order_context(db, cfg, day, order_id):
+    """Bind attribution inside the existing intent transaction. Unknown versions stay unknown."""
+    scope = db.get_meta("account")
+    if not scope:
+        return
+    source = os.getenv("GITHUB_SHA","")
+    record = dict(schema=1,day=day,scope=scope,mode=cfg.mode,config=config_digest(cfg),
+                  period=db.get_meta("contest_period_v1"),
+                  source=source if re.fullmatch("[0-9a-f]{40}",source) else None)
+    key = f"order_context:v1:{order_id}"
+    if db.get_meta(key) is not None:
+        raise ValueError("Duplicate order context")
+    db.set_meta(key,json.dumps(record,sort_keys=True,allow_nan=False))

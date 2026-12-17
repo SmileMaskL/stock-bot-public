@@ -44,3 +44,12 @@ domestic-stop.request
 *.enc
 control.json
 private-console.log
+
+# Local settlement exports, private comparison inputs and contest requests
+*.xls
+*.xlsx
+*.csv
+*settlement*.json
+*period-request*.json
+*contest-request*.json
+cursor.json

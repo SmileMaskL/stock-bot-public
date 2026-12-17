@@ -98,8 +98,10 @@ def test_zero_qty_not_an_order_or_fee():
 def test_adverse_extreme_before_profit_and_stop_slippage():
     bars,h=dataset()
     bars[7]=replace(bars[7],high=10600,low=9600)
-    a=run((bars,h))
-    b=run((bars,h),risk=Limits(stop_slip_pct=.5))
+    # Hold exposure constant to isolate slippage. Dynamic sizing is checked separately.
+    a=run((bars,h),risk=Limits(position_pct=3))
+    b=run((bars,h),risk=Limits(position_pct=3,stop_slip_pct=.5))
+    assert a["completed"][0].quantity == b["completed"][0].quantity > 0
     assert a["completed"][0].reason=="STOP_LOSS"
     assert b["net"]<a["net"]<0 and b["drawdown_pct"]>a["drawdown_pct"]
 
@@ -223,6 +225,9 @@ def test_filter_comparison_uses_only_past_same_config(tmp_path,offset,stage,expe
         def check(rows):
             return match_filter_observations(trial["proposals"],rows,config_digest(cfg))
         assert check([row])[expected] == 1
+        assert check([row])["trace"]==[]
+        detailed=match_filter_observations(trial["proposals"],[row],config_digest(cfg),details=True)
+        assert detailed["trace"][0]["verdict"]==expected
         assert check([])["unobserved"] == 1
         assert not check([row])["operational_equivalence"]
         with pytest.raises(ValueError):
@@ -233,3 +238,52 @@ def test_filter_comparison_uses_only_past_same_config(tmp_path,offset,stage,expe
             assert check([dict(row,news_id_hash=None)])["incomplete"] == 1
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("low,halt",[(9800,False),(9700,True),(9200,True)])
+def test_adverse_portfolio_tape_limits_two_simultaneous_orders_without_erasing_halt(low,halt):
+    from portfolio_replay import CAPITAL_COST,stress_plan
+    bars,hist=dataset()
+    for i in range(7,len(bars)):
+        bars[i]=replace(bars[i],open=low,high=low,low=low,close=low)
+    data={DAY:{c:(bars,hist) for c in (CODE,"222222")}}
+    result=replay(data,P,costs=CAPITAL_COST)
+    assert result["trades"]==2 and result["halted"] is halt
+    assert result["drawdown_pct"]<.315 if not halt else result["drawdown_pct"]>.35
+    assert all(t.reason=="STOP_LOSS" for t in result["completed"])
+    assert sum(t.quantity for t in result["completed"])<=87
+    assert stress_plan(P,Limits())["initial_exposure_pct"]==pytest.approx(4.375)
+    assert result["net"]==pytest.approx(result["closing_equity"]-Limits().capital)
+    if low==9200:
+        assert result["drawdown_pct"]>.5 and not result["live_approved"]
+
+
+def test_primary_cost_pf_withheld_and_sensitivity_separate():
+    r=walk_forward({DAY:{CODE:dataset()}},P)
+    primary=r["primary_cost_review"]
+    assert primary["profit_factor"] is primary["passed"] is None
+    assert primary["minimum_pf"]==1.3 and primary["minimum_completed"]==200
+    assert primary["daily_target_pct"]==primary["drawdown_target_pct"]==.5
+    costs=r["cost_scenarios"]
+    for key in ("fee_pct","slippage_pct","sell_tax_pct"):
+        assert costs["fee_and_slippage_x2"][key]==costs["assumed"][key]*(1 if key=="sell_tax_pct" else 2)
+    assert not r["double_fee_slippage_diagnostic"]["changes_acceptance"]
+    assert not r["promotion_eligible"] and not r["screen"]
+
+
+@pytest.mark.parametrize("bad",["quantity","price","duplicate","invalid_stop","invalid_slot","unpriced"])
+def test_budget_rejects_ambiguous_exposures(bad):
+    from portfolio_budget import Holding,portfolio_budget
+    h=Holding(CODE,3,10000,9900,9900)
+    args=dict(equity=1e7,floor=9_965_000,slots=2,stop_pct=2,buy_pct=.6,sell_pct=.9,
+              extra_pct=.1,positions=[h],pending=[])
+    used=portfolio_budget(**args).committed_loss
+    assert used==3*(9900-9800*.99)
+    if bad=="quantity": args["pending"]=[("222222",True,10000)]
+    if bad=="price": args["positions"]=[replace(h,entry=float("nan"))]
+    if bad=="duplicate": args["positions"]=[h,h]
+    if bad=="invalid_stop": args["stop_pct"]=100
+    if bad=="invalid_slot": args["slots"]=False
+    if bad=="unpriced": args["pending"]=[("222222",2,0)]
+    with pytest.raises(ValueError):
+        portfolio_budget(**args)

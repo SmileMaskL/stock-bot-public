@@ -14,6 +14,8 @@ import holidays
 from logger import TradeRecorder, get_logger
 from capital_guard import CapitalGuard
 import paper_profile as profile
+from portfolio_budget import Holding, ledger_budget
+import time as monotonic_clock
 
 KST = ZoneInfo("Asia/Seoul")
 
@@ -94,6 +96,30 @@ class RiskManager:
         policy=risk_cfg.get('capital_protection') or {}
         self.capital=CapitalGuard(policy,recorder) if policy.get('enabled') else None
         self.lock = OrderLock()
+        self._portfolio = None
+
+    def observe_portfolio(self, day, balance, *, healthy):
+        self._portfolio = None
+        if not healthy or not self.capital:
+            return
+        holdings = tuple(Holding(h["code"],h["qty"],h["avg_price"],h["current_price"],h["current_price"])
+                         for h in balance["holdings"])
+        self._portfolio = (day,balance["total_equity"],holdings,monotonic_clock.monotonic())
+
+    def portfolio_limit(self, day, equity, *, code=None, exclude=None):
+        cap = self.capital
+        ceiling = cap.position_budget(day,equity,self.max_positions)
+        if not self.cfg.get("capital_protection",{}).get("enabled"):
+            return ceiling  # historical fixtures
+        if getattr(cap,"paper_window",None) is not None:
+            # The separately approved one-entry window already reserves its entire
+            # budget on dispatch. Never expand it using general-account capacity.
+            return ceiling
+        if (not self._portfolio or not 0 <= monotonic_clock.monotonic()-self._portfolio[3] <= 60
+                or cap.latest_equity != equity or self.is_kill_switch(day)):
+            return 0.
+        return min(ceiling,ledger_budget(self.recorder,self._portfolio,day,equity,cap,
+                                         self.max_positions,code=code,exclude=exclude))
 
     # ------------------------------------------------------------------
     # 장 운영 시간
@@ -171,7 +197,7 @@ class RiskManager:
         if self.capital:
             if self.capital.latest_equity is None:
                 return SizingResult(0, 'Capital observation unavailable')
-            budget=min(budget,self.capital.position_budget(self.capital.day,total_equity,self.max_positions))
+            budget=min(budget,self.portfolio_limit(self.capital.day,total_equity))
         unit_cost = price * (1 + max(0.0, self.fee_buffer_pct) / 100.0)
         if unit_cost <= 0 or not math.isfinite(unit_cost) or not math.isfinite(budget):
             return SizingResult(0, "수량 계산 불가(비정상 값)")

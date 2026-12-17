@@ -5,6 +5,7 @@ import json
 import math
 import os
 from copy import deepcopy
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
 from datetime import datetime
@@ -120,7 +121,7 @@ def submit(ctx: OrderContext, trade_date: str, code: str, side: str, qty: int, r
             return SKIPPED
         equity=ctx.risk.capital.latest_equity
         budget=min(equity*ctx.risk.max_position_pct/100,
-                   ctx.risk.capital.position_budget(trade_date,equity,ctx.risk.max_positions))
+                   ctx.risk.portfolio_limit(trade_date,equity,code=code))
         if not math.isfinite(ref_price) or ref_price<=0 or qty*ref_price*(1+ctx.risk.fee_buffer_pct/100)>budget+1e-6:
             ctx.log.info('신규 진입 자본 위험 예산 초과')
             return SKIPPED
@@ -135,8 +136,41 @@ def submit(ctx: OrderContext, trade_date: str, code: str, side: str, qty: int, r
         ctx.risk.lock.acquire(code, "SELL")  # 청산은 잠금과 무관하게 진행, 잠금만 설정
 
     # API 호출 전에 주문 의도를 먼저 영속화 → 호출 중 프로세스가 죽어도 재시작 시 체결조회로 대사
-    order_id = ctx.db.record_order(code=code, side=side, qty=qty, price=limit_price if limit_price is not None else ref_price, order_type=order_type,
-                                    reason=reason, status="PENDING_SUBMIT", trade_date=trade_date)
+    grouped = (side == "BUY" and ctx.risk.capital is not None and paper_window is None
+               and ctx.cfg.risk.get("capital_protection",{}).get("enabled") is True)
+
+    intent_scope = ctx.db.get_meta('account') if grouped else None
+
+    def room(exclude=None):
+        current = ctx.risk.capital.latest_equity
+        if not current or ctx.inventory_conflict() or ctx.db.get_meta("account") != intent_scope:
+            return False
+        if exclude is not None:
+            pending = [row for row in ctx.db.open_orders() if row["id"] == exclude]
+            expected = (trade_date, code, "BUY", qty, 0, "PENDING_SUBMIT", order_type,
+                        limit_price if limit_price is not None else ref_price)
+            if len(pending) != 1 or tuple(pending[0][k] for k in
+                    ("trade_date","code","side","qty","filled_qty","status","order_type","price")) != expected:
+                return False
+        budget = min(current*ctx.risk.max_position_pct/100,
+                     ctx.risk.portfolio_limit(trade_date,current,code=code,exclude=exclude))
+        return qty*ref_price*(1+ctx.risk.fee_buffer_pct/100) <= budget+1e-6
+
+    if grouped and ctx.db.in_transaction:
+        ctx.risk.lock.release(code)
+        return SKIPPED
+    journal = grouped or bool(ctx.db.get_meta('account'))
+    with (ctx.db.transaction() if journal else nullcontext()):
+        # BEGIN IMMEDIATE serializes the last check and reservation across connections.
+        if grouped and not room():
+            ctx.risk.lock.release(code)
+            return SKIPPED
+        order_id = ctx.db.record_order(code=code, side=side, qty=qty,
+            price=limit_price if limit_price is not None else ref_price, order_type=order_type,
+            reason=reason, status="PENDING_SUBMIT", trade_date=trade_date)
+        if ctx.cfg.mode == "virtual":
+            from runtime_evidence import bind_order_context
+            bind_order_context(ctx.db,ctx.cfg,trade_date,order_id)
     news_observation = {} if side == 'BUY' and ctx.cfg.raw.get('news_selection',{}).get('enabled') else None
     check = (ctx.buy_guard(trade_date, code, reason.startswith(AI_MOMENTUM), news_observation) if side == "BUY"
              else ctx.market_guard)
@@ -185,6 +219,10 @@ def submit(ctx: OrderContext, trade_date: str, code: str, side: str, qty: int, r
                 return False
             if not allowed:
                 return False
+        if grouped and not room(order_id):
+            if prior_dispatch_intent:
+                raise OrderUncertainError("BUDGET_CHANGED","재전송 전 포트폴리오 재대사 필요")
+            return False
         sent_at = current_order_time()
         if sent_at is None:
             return False
@@ -241,6 +279,10 @@ def submit(ctx: OrderContext, trade_date: str, code: str, side: str, qty: int, r
         if permit is not None and not permit.recheck(order_id):
             if prior_dispatch_intent:
                 raise OrderUncertainError("SELL_PROOF_EXPIRED", "매도 재전송 전 재대사 필요")
+            return False
+        if grouped and not room(order_id):
+            if prior_dispatch_intent:
+                raise OrderUncertainError("BUDGET_CHANGED","재전송 직전 포트폴리오 재대사 필요")
             return False
         prior_dispatch_intent = True
         return True

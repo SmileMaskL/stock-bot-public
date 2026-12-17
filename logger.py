@@ -389,6 +389,8 @@ class TradeRecorder:
     def bind_account(self, fingerprint: str) -> None:
         """DB 를 특정 MODE+계좌에 묶는다. 다른 계좌의 상태(Kill-Switch/미체결/포지션)가 섞이는 사고 방지."""
         rows = self._query("SELECT value FROM meta WHERE key='account'")
+        if self.get_meta("contest_stage_v1") is not None:
+            raise AccountMismatchError("Inactive contest staging data cannot be bound to a running bot.")
         if not rows:
             self._exec("INSERT INTO meta(key, value) VALUES('account', ?)", (fingerprint,))
         elif rows[0]["value"] != fingerprint:

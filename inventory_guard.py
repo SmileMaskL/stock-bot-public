@@ -4,6 +4,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import math
+import json
+import hashlib
+import os
+import re
+from runtime_evidence import config_digest
 from typing import Callable
 
 URGENT = frozenset({"KILL_SWITCH","STOP_LOSS","TRAILING_STOP","EOD_CLOSE","DART_EXIT"})
@@ -63,3 +68,57 @@ def verified_remainder(day, code, owned, held, avg, matched_at, now, executions,
         else:
             return False
     return int(original) in seen and reduction == owned-held
+
+
+def _identity(db, cfg, scope, day, code, qty, avg):
+    if (not scope or scope != db.get_meta("account") or not re.fullmatch("[0-9a-f]{16}",scope)
+            or cfg.mode != "virtual"):
+        return None
+    source = os.getenv("GITHUB_SHA","")
+    if not re.fullmatch("[0-9a-f]{40}",source):
+        return None
+    fills = [row for row in db.executions_on(day) if row["code"] == code]
+    if not fills or db.owned_shares(code,day) != qty:
+        return None
+    details = [scope,day,code,qty,avg,source,config_digest(cfg),db.get_meta("contest_period_v1"),fills]
+    return hashlib.sha256(json.dumps(details,sort_keys=True,allow_nan=False).encode()).hexdigest()
+
+
+def observation_key(day, code):
+    return f"inventory_normal:v1:{day}:{code}"
+
+
+def invalidate_observation(db,day,code):
+    key = observation_key(day,code)
+    if db.get_meta(key) not in (None,"invalid"):
+        db.set_meta(key,"invalid")
+
+
+def record_normal(db,cfg,scope,day,code,qty,avg,now):
+    identity = _identity(db,cfg,scope,day,code,qty,avg)
+    if (identity and now.strftime("%z") == "+0900" and now.strftime("%Y%m%d") == day
+            and not db.in_transaction and not db.open_orders()):
+        payload = dict(identity=identity,observed_at=now.isoformat())
+        db.set_meta(observation_key(day,code),json.dumps(payload,sort_keys=True))
+
+
+def restore_normal(db,cfg,scope,day,code,qty,avg,now):
+    # A prior observation is context for the external reduction check only.
+    # It cannot by itself permit any sell or change the bot position.
+    if db.in_transaction or db.open_orders() or now.strftime("%z") != "+0900":
+        return None
+    raw = db.get_meta(observation_key(day,code))
+    if not raw or raw == "invalid":
+        return None
+    try:
+        saved = json.loads(raw)
+        observed = datetime.fromisoformat(saved["observed_at"])
+        identity = _identity(db,cfg,scope,day,code,qty,avg)
+        if (not identity or saved != dict(identity=identity,observed_at=observed.isoformat())
+                or raw != json.dumps(saved,sort_keys=True) or observed.strftime("%z") != "+0900"
+                or observed.strftime("%Y%m%d") != day or now.date() != observed.date()
+                or not 0 <= (now-observed).total_seconds() <= 1800):
+            return None
+        return qty,avg,observed
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return None
