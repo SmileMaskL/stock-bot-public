@@ -33,14 +33,14 @@ KST = ZoneInfo("Asia/Seoul")
 # TR_ID 매핑 (실전 / 모의)
 # ---------------------------------------------------------------------------
 TR_IDS: dict[str, dict[str, str]] = {
-    "buy":            {"real": "TTTC0802U", "virtual": "VTTC0802U"},   # 현금 매수
-    "sell":           {"real": "TTTC0801U", "virtual": "VTTC0801U"},   # 현금 매도
-    "cancel":         {"real": "TTTC0803U", "virtual": "VTTC0803U"},   # 정정/취소
+    "buy":            {"real": "TTTC0012U", "virtual": "VTTC0802U"},   # 현금 매수
+    "sell":           {"real": "TTTC0011U", "virtual": "VTTC0801U"},   # 현금 매도
+    "cancel":         {"real": "TTTC0013U", "virtual": "VTTC0803U"},   # 정정/취소
     "balance":        {"real": "TTTC8434R", "virtual": "VTTC8434R"},   # 잔고 조회
     "orderable":      {"real": "TTTC8908R", "virtual": "VTTC8908R"},   # 매수 가능 조회
     # Official demo/inner route: examples_llm/domestic_stock/inquire_daily_ccld.
-    # Verified with read-only paper order reconciliation; real route not changed.
-    "daily_ccld":     {"real": "TTTC8001R", "virtual": "VTTC0081R"},   # 일별 주문체결 조회(3개월 이내)
+    # The desktop live session also checks for outside orders on other venues.
+    "daily_ccld":     {"real": "TTTC0081R", "virtual": "VTTC0081R"},   # 일별 주문체결 조회(3개월 이내)
     "price":          {"real": "FHKST01010100", "virtual": "FHKST01010100"},  # 현재가 (시세는 공통)
     "daily_chart":    {"real": "FHKST03010100", "virtual": "FHKST03010100"},  # 기간별 일봉
     "investor":       {"real": "FHKST01010900", "virtual": "FHKST01010900"},  # 투자자별 매매동향(일별)
@@ -315,7 +315,7 @@ class KISClient:
             if not force:
                 if self._token and self._token_valid(self._token_expires):
                     return self._token
-                if self._load_cached_token():
+                if not getattr(self, "memory_tokens", False) and self._load_cached_token():
                     self.log.info("캐시된 접근토큰 재사용 (만료: %s)", self._token_expires)
                     return self._token  # type: ignore[return-value]
             return self._issue_token()
@@ -337,7 +337,8 @@ class KISClient:
             if resp.status_code == 200 and token:
                 expires = self._parse_token_expiry(data)
                 self._token, self._token_expires = token, expires
-                self._save_cached_token()
+                if not getattr(self, "memory_tokens", False):
+                    self._save_cached_token()
                 self.log.info("새 접근토큰 발급 완료 (만료: %s)", expires)
                 return token
             code = str(data.get("error_code") or data.get("msg_cd") or resp.status_code)
@@ -408,8 +409,14 @@ class KISClient:
             headers = self._headers(tr_id, tr_cont)
             if method.upper() != 'GET' and (Path(__file__).resolve().parent / '.trading-disabled').exists():
                 raise OrderBlockedError('HOST_DISABLED', 'Order blocked: this installation no longer owns trading.')
+            # A local live session can only narrow the per-order guard. Re-evaluate
+            # it after the journal/strategy guard and before every transport attempt.
             if guard is not None and not guard():
                 raise OrderBlockedError("BLOCKED", f"{tr_id} 전송 직전 검사 실패(장 운영시간/진입시간 경과) - 전송 안 함")
+            session_guard = getattr(self, 'session_guard', None)
+            if method != 'GET' and session_guard is not None:
+                if guard is None or not session_guard(method, path, tr_id, body):
+                    raise OrderBlockedError('SESSION_BLOCKED', 'Order blocked by desktop session')
             try:
                 if method == "GET":
                     resp = self.session.get(url, headers=headers, params=params, timeout=self.timeout, allow_redirects=False)
@@ -775,8 +782,7 @@ class KISClient:
             params = {**self._account(), "INQR_STRT_DT": day, "INQR_END_DT": day, "SLL_BUY_DVSN_CD": "00",
                       "INQR_DVSN": "00", "PDNO": "", "CCLD_DVSN": "00", "ORD_GNO_BRNO": "", "ODNO": "",
                       "INQR_DVSN_3": "00", "INQR_DVSN_1": "", "CTX_AREA_FK100": fk, "CTX_AREA_NK100": nk}
-            if self.mode == 'virtual':
-                params['EXCG_ID_DVSN_CD'] = 'KRX'
+            params['EXCG_ID_DVSN_CD'] = 'KRX' if self.mode == 'virtual' else 'ALL'
             data, headers = self.request("GET", PATHS["daily_ccld"], self.tr("daily_ccld"), params=params, tr_cont=tr_cont)
             rows = data.get("output1")
             # 불완전한 조회 결과를 '주문 없음'으로 해석하면 응답유실 주문을 미접수로 오판 → 중복 주문 위험
@@ -825,8 +831,7 @@ class KISClient:
                   "SLL_BUY_DVSN_CD": "02" if side == "BUY" else "01", "INQR_DVSN": "00", "PDNO": code,
                   "CCLD_DVSN": "00", "ORD_GNO_BRNO": "", "ODNO": "", "INQR_DVSN_3": "00", "INQR_DVSN_1": "",
                   "CTX_AREA_FK100": "", "CTX_AREA_NK100": ""}
-        if self.mode == 'virtual':
-            params['EXCG_ID_DVSN_CD'] = 'KRX'
+        params['EXCG_ID_DVSN_CD'] = 'KRX' if self.mode == 'virtual' else 'ALL'
         data, _ = self.request("GET", PATHS["daily_ccld"], self.tr("daily_ccld"), params=params)
         out2 = data.get("output2")
         if isinstance(out2, list):
@@ -867,7 +872,7 @@ class KISClient:
         else:
             raise InvalidOrderError(f"지원하지 않는 주문 유형: {order_type}")
         body = {**self._account(), "PDNO": code, "ORD_DVSN": ord_dvsn, "ORD_QTY": str(qty), "ORD_UNPR": unpr}
-        if exchange == "KRX":
+        if exchange == "KRX" and self.mode == "virtual":
             tr_id = self.tr("buy" if side == "BUY" else "sell")
         else:
             body.update({"EXCG_ID_DVSN_CD": exchange, "SLL_TYPE": "01" if side == "SELL" else "", "CNDT_PRIC": ""})
@@ -895,7 +900,7 @@ class KISClient:
                 "RVSE_CNCL_DVSN_CD": "02", "ORD_QTY": str(int(qty)) if qty > 0 else "0", "ORD_UNPR": "0",
                 "QTY_ALL_ORD_YN": "N" if qty > 0 else "Y"}
         tr_name = "cancel"
-        if exchange != "KRX":   # 원주문과 같은 거래소로 취소해야 한다
+        if exchange != "KRX" or self.mode == "real":   # 원주문과 같은 거래소로 취소해야 한다
             body["EXCG_ID_DVSN_CD"] = exchange
             tr_name = "cancel_ex"
         data, _ = self.request("POST", PATHS["cancel"], self.tr(tr_name), body=body, idempotent=False, guard=guard)

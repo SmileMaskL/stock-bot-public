@@ -22,6 +22,9 @@ def test_candidate_excludes_tests_state_secrets_and_experimental_commands(tmp_pa
     assert 'paper_validation_window' in manifest['experimental_entrypoints_removed']
     with zipfile.ZipFile(target) as archive:
         names=archive.namelist()
+        assert {"StockBot.cmd", "trade_mode.py", "desktop_profile.py"} <= set(names)
+        assert b"trade_mode.py" in archive.read("StockBot.cmd")
+        assert b" live" not in archive.read("StockBot.cmd")
         assert not any(n.endswith(('.db','.enc','.yaml','.log')) or n.startswith(('.env','tests/','experiments/')) for n in names)
         assert not any(n in names for n in ('backtest.py','order_cli.py','github_paper_runner.py',
                                             'session_rehearsal.py','rehearsal_recovery.py',

@@ -17,7 +17,7 @@ import zipfile
 
 from build_runtime_candidate import ROOT, build
 
-CRITICAL_SUITES = ('test_broker_reconciliation_integrity.py', 'test_paper_daily_query.py',
+CRITICAL_SUITES = ('test_trade_mode.py', 'test_broker_reconciliation_integrity.py', 'test_paper_daily_query.py',
                    'test_protection_heartbeat.py', 'test_broker_cost_bounds.py', 'test_market_news.py',
                    'test_order_news_evidence.py', 'test_order_trade_date_guard.py',
                    'test_runtime_evidence.py', 'test_paper_orderbook.py', 'test_inventory_boundary.py')

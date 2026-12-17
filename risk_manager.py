@@ -198,6 +198,8 @@ class RiskManager:
             if self.capital.latest_equity is None:
                 return SizingResult(0, 'Capital observation unavailable')
             budget=min(budget,self.portfolio_limit(self.capital.day,total_equity))
+        if "session_entry_ceiling_krw" in self.cfg:
+            budget = min(budget, self.cfg["session_entry_ceiling_krw"])
         unit_cost = price * (1 + max(0.0, self.fee_buffer_pct) / 100.0)
         if unit_cost <= 0 or not math.isfinite(unit_cost) or not math.isfinite(budget):
             return SizingResult(0, "수량 계산 불가(비정상 값)")

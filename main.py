@@ -1353,6 +1353,9 @@ class TradingBot:
             self._handle_error("filter_observation",exc)
 
     def _scan_entries(self, trade_date: str, balance: dict[str, Any]) -> None:
+        gate = getattr(self.client, "session_guard", None)
+        if self.cfg.is_real and gate is not None and not gate.entry_open():
+            return  # No new intent. Existing orders and risk exits are still managed.
         if self._inventory_conflict or (not self.manage_external and any(
                 not self.db.get_position(h["code"]) for h in balance["holdings"])):
             return
@@ -1646,9 +1649,22 @@ def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> 
     enforce_domestic_runtime(cfg)
     if not skip_confirm and not confirm_real_mode(cfg):
         return None
+    return _assemble_bot(cfg, load_secrets())
+
+
+def _assemble_bot(cfg, secrets, *, session_client=None):
+    """The regular CLI remains paper only. The desktop path supplies a gated client."""
+    if cfg.is_real:
+        if (session_client is None or session_client.mode != 'real'
+                or session_client.base_url != cfg.domain
+                or session_client.account_no != secrets.account_no
+                or session_client.account_prdt_cd != secrets.account_prdt_cd
+                or not callable(getattr(session_client, 'session_guard', None))):
+            raise ConfigError('Live session client missing or mismatched')
+    elif session_client is not None:
+        raise ConfigError('Session client forbidden in paper mode')
     setup_logging(cfg.path("log_dir"))
     log = get_logger("main")
-    secrets = load_secrets()
     log.info("설정 로드 완료: MODE=%s, 서버=%s, %r", cfg.mode, cfg.domain, secrets)
     recorder = TradeRecorder(cfg.path("db_file"), cfg.path("report_dir"))
     fingerprint = account_fingerprint(cfg.mode, secrets.account_no, secrets.account_prdt_cd)
@@ -1662,7 +1678,7 @@ def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> 
                         refresh_sec=int(cfg.document["refresh_sec"]))
     notifier = Notifier(recorder, prefix=f"[{'실전' if cfg.is_real else '모의'}]",
                         on_event=lambda td: doc.maybe_render(td, force=True))
-    client = build_client(cfg, secrets)
+    client = session_client if cfg.is_real else build_client(cfg, secrets)
     risk = RiskManager(cfg.risk, cfg.market, recorder, cfg.strategy)
     try:
         _configure_paper_validation(cfg, risk, recorder, fingerprint, now_kst)
@@ -1675,7 +1691,7 @@ def build_bot(config_path: str | None = None, *, skip_confirm: bool = False) -> 
     bot = TradingBot(cfg, client, recorder, notifier, risk, doc=doc, ai=advisor)
     bot.account_fp = fingerprint
     holder["bot"] = bot
-    if cfg.mode == 'virtual' and cfg.raw.get('free_news', {}).get('enabled'):
+    if cfg.raw.get('free_news', {}).get('enabled'):
         from market_news import MarketNews
         bot.market_news = MarketNews(cfg.path('report_dir'), clock=now_kst,
                                      require_fresh=bool(cfg.raw['free_news'].get('require_fresh', False)))

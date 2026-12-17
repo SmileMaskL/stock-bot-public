@@ -204,17 +204,17 @@ def test_tr_id_virtual_exact() -> None:
 
 
 def test_tr_id_real_exact() -> None:
-    assert get_tr_id("buy", "real") == "TTTC0802U"
-    assert get_tr_id("sell", "real") == "TTTC0801U"
+    assert get_tr_id("buy", "real") == "TTTC0012U"
+    assert get_tr_id("sell", "real") == "TTTC0011U"
     assert get_tr_id("balance", "real") == "TTTC8434R"
 
 
 def test_all_virtual_trading_tr_ids_start_with_V() -> None:
     for name, m in kis_api.TR_IDS.items():
-        if name == 'daily_ccld':
-            # The verified official demo query migrated independently of the
-            # unchanged real query; IDs must not be inferred by V-prefixing.
-            assert m == {'real':'TTTC8001R','virtual':'VTTC0081R'}
+        # Existing paper order routes are intentionally independent of live IDs.
+        expected = {'buy':'VTTC0802U','sell':'VTTC0801U','cancel':'VTTC0803U'}
+        if name in expected:
+            assert m['virtual'] == expected[name]
             continue
         if m["real"].startswith("TTTC"):
             assert m["virtual"] == "V" + m["real"][1:], name
