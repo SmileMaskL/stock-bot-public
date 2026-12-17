@@ -735,6 +735,8 @@ def make_bot(tmp_path: Path, client: FakeClient, watchlist=("005930",), now: dat
     cfg.raw["strategy"]["rsi_min"] = 0
     cfg.raw["strategy"]["rsi_max"] = 100
     # Historical fixtures exercise explicit virtual opt-in and market-order compatibility.
+    cfg.raw["risk"].pop("capital_protection", None)
+    cfg.raw["risk"].update(daily_loss_limit_pct=3.,max_position_pct=20.,max_positions=5,fee_buffer_pct=.1)
     cfg.raw["risk"]["manage_external_holdings"] = True
     cfg.raw["strategy"]["bounded_entry_orders"] = False
     cfg.raw["risk"].update(risk_over)
@@ -1778,6 +1780,7 @@ def test_cli_timeout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def test_build_advisor_provider_selection(monkeypatch: pytest.MonkeyPatch, recorder: TradeRecorder) -> None:
     import ai_advisor
     cfg = dict(config_mod.load_config(ROOT / "config.yaml").ai)
+    cfg["enabled"] = True  # explicit offline provider test
     monkeypatch.setattr(ai_advisor, "find_claude_cli", lambda: ["claude.exe"])
     monkeypatch.setattr(ai_advisor, "find_codex_cli", lambda: ["node", "codex.js"])
     adv = ai_advisor.build_advisor(cfg, "", "", recorder)                       # 키 없음 → CLI

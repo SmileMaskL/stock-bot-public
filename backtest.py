@@ -280,7 +280,7 @@ def _print_metrics(title: str, m: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="KIS 자동매매 전략 백테스트")
+    ap = argparse.ArgumentParser(description="일봉 진단만 지원 · 성과 검증은 portfolio_review.py 사용")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--csv", help="일봉 CSV 경로 (date,open,high,low,close,volume)")
     src.add_argument("--code", help="종목코드 (KIS API 로 일봉 다운로드, .env 필요)")
@@ -294,6 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--position-pct", type=float, default=5.0, help="1회 진입 시 자금 비중(%%)")
     ap.add_argument("--grid", action="store_true", help="K/익절/손절 그리드 서치")
     ap.add_argument("--config", default=None)
+    ap.add_argument("--diagnostic-only",action="store_true",help="진단 전용 실행 확인")
     args = ap.parse_args(argv)
     print("일봉 진단 전용 · 전일 거래량 대용 · 장중 체결 순서 미검증 · 전략 채택 금지")
 
@@ -320,6 +321,9 @@ def main(argv: list[str] | None = None) -> int:
         validate_cli_values(args.position_pct, overrides)
     except ValueError as exc:
         print(f"인자 오류: {exc}")
+        return 2
+    if not args.diagnostic_only:
+        print("진단에만 --diagnostic-only 옵션을 지정하세요.")
         return 2
     params = replace(params, **overrides)
     bt = cfg.backtest

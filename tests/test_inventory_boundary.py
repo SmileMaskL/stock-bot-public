@@ -209,3 +209,113 @@ def test_drift_in_same_run_attempt_blocks_initialization(tmp_path,monkeypatch):
     with pytest.raises(RuntimeError):
         record_runtime_evidence(bot,"a"*40,bot.clock())
     assert db.get_meta(key)==old
+
+
+def reduced_position(tmp_path, monkeypatch):
+    bot,db,c = isolated(tmp_path)
+    c.mode = "virtual"
+    seed(db,3)
+    # Synthetic historical clock, without pending settlement.
+    monkeypatch.setattr(db,"recent_fill_codes",lambda *args:set())
+    c.holdings = [holding(3,price=10000)]
+    bot._sync_balance(DAY)
+    bot.clock.t = bot.clock().replace(hour=10,minute=8)
+    c.holdings = [holding(2)]
+    c.orders = [dict(odno=n,order_date=DAY,code=CODE,side=side,order_time=t,
+                     ord_qty=q,filled_qty=q,avg_price=p,remaining_qty=0,
+                     rejected_qty=0,cancelled=False)
+                for n,side,t,q,p in (("100","BUY","095000",3,10000),
+                                     ("101","SELL","100300",1,9800))]
+    original = c.place_order
+    def guarded(*args,**kw):
+        if not kw["guard"]():
+            raise kis_api.InvalidOrderError("guard")
+        return original(*args,**kw)
+    c.place_order = guarded
+    return bot,db,c
+
+
+@pytest.mark.parametrize("reason",["STOP_LOSS","EOD_CLOSE","KILL_SWITCH","DART_EXIT"])
+def test_proven_manual_reduction_only_exits_available_remainder(tmp_path,monkeypatch,reason):
+    bot,db,c = reduced_position(tmp_path,monkeypatch)
+    if reason == "EOD_CLOSE":
+        bot.clock.t = bot.clock().replace(hour=15,minute=15)
+        c.holdings = [holding(2,price=10000)]
+    if reason == "DART_EXIT":
+        monkeypatch.setattr(bot,"_dart_severe",lambda *a:True)
+    bot.notifier.error = MagicMock()
+    bal = bot._sync_balance(DAY)
+    bot._sync_balance(DAY)
+    bot.notifier.error.assert_called_once()
+    assert bot._inventory_conflict
+    if reason == "KILL_SWITCH":
+        bot._liquidate_all(DAY,bal,reason)
+    else:
+        bot._manage_positions(bot.clock(),DAY,bal)
+    assert c.placed == [(CODE,"SELL",2)]
+    assert db.open_orders()[0]["reason"] == reason
+    assert db.owned_shares(CODE,DAY) == 3 and len(db.executions_on(DAY)) == 1
+    bot._liquidate_all(DAY,bal,"KILL_SWITCH")
+    assert len(c.placed) == 1
+
+
+@pytest.mark.parametrize("case",[
+    "no_match","late_buy","no_detail","bad_amount","open","deferred","wrong_date","inferred",
+    "repeat","alias","future","manual_buy","unknown_id","partial","price_drift","not_sellable",
+    "live","uncertain","conflict","recheck","quantity","forged","no_reconciliation","time_guard",
+    "zero","ordinary_tp","ai","stale_dispatch","inventory_move","restarted"])
+def test_unproved_or_non_emergency_exit_blocked(tmp_path,monkeypatch,case):
+    bot,db,c = reduced_position(tmp_path,monkeypatch)
+    if case == "no_match": bot._matched_inventory.clear()
+    if case == "late_buy": c.orders[0]["order_time"] = "100500"
+    if case == "no_detail": c.orders.pop()
+    if case == "bad_amount": c.orders[0]["avg_price"] = 9999
+    if case == "open": c.orders[1]["remaining_qty"] = 1
+    if case == "deferred": monkeypatch.setattr(db,"recent_fill_codes",lambda *a:{CODE})
+    if case == "wrong_date": c.orders[1]["order_date"] = "20250530"
+    if case == "inferred": c.orders[1]["date_inferred"] = True
+    if case == "repeat": c.orders.append(c.orders[-1].copy())
+    if case == "alias": c.orders[0]["odno"] = "0100"
+    if case == "future": c.orders[1]["order_time"] = "115900"
+    if case == "manual_buy": c.orders.append(dict(c.orders[0],odno="102"))
+    if case == "unknown_id": c.orders[0]["odno"] = "102"
+    if case == "partial": c.orders[1]["ord_qty"] = 2
+    if case == "price_drift": c.holdings[0]["avg_price"] = 9900
+    if case == "not_sellable": c.holdings[0]["ord_psbl_qty"] = 1
+    if case == "live": c.mode = "real"
+    if case == "uncertain":
+        db.record_order(code=CODE,side="BUY",qty=1,price=10000,order_type="LIMIT",reason="ENTRY",
+                        status="UNCERTAIN",trade_date=DAY)
+    if case == "conflict": bot._identity_blocked_orders.add(77)
+    if case == "quantity": c.orders[1].update(ord_qty=2,filled_qty=2)
+    if case == "forged": c.orders[1]["filled_qty"] = True
+    if case == "no_reconciliation": bot._reconcile_ok = False
+    if case == "time_guard": c.orders[1]["order_time"] = "095900"
+    if case == "zero": c.holdings = []
+    if case == "restarted":
+        db.set_meta(bot._reduction_key(CODE,db.get_position(CODE)),"review_required")
+        c.holdings = [holding(3)]
+    bot._sync_balance(DAY)
+    if case == "recheck": c.holdings = [holding(1)]
+    if case == "stale_dispatch":
+        import types
+        clock = iter([0,6])
+        monkeypatch.setattr(main,"_time",types.SimpleNamespace(monotonic=lambda:next(clock,7)))
+    if case == "inventory_move":
+        original = c.place_order
+        def move(*args,**kwargs):
+            bot._last_holdings[CODE] = 1
+            return original(*args,**kwargs)
+        c.place_order = move
+    reason = {"ordinary_tp":"TAKE_PROFIT_PARTIAL","ai":"AI_NEWS_EXIT"}.get(case,"STOP_LOSS")
+    assert bot._place(DAY,CODE,"SELL",2,9700,reason) in ("SKIPPED","REJECTED")
+    assert not c.placed
+    assert db.owned_shares(CODE,DAY) == 3
+
+
+def test_unresolved_shortage_cannot_mark_daily_final(tmp_path,monkeypatch):
+    bot,db,c = reduced_position(tmp_path,monkeypatch)
+    bot.risk.init_day(DAY,10000000)
+    bot._sync_balance(DAY)
+    bot._maybe_daily_report(DAY)
+    assert not db.get_daily_state(DAY)["report_done"]

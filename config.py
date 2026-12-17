@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from pathlib import Path
@@ -17,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 import yaml
 from strategy import strategy_defaults
+from paper_profile import reference_risk, apply_profile
 from dotenv import load_dotenv
 
 KST = ZoneInfo("Asia/Seoul")
@@ -164,10 +166,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "watchlist": [],
     "strategy": strategy_defaults(),
-    "risk": {
-        "daily_loss_limit_pct": 3.0, "max_position_pct": 20.0, "max_positions": 5,
-        "fee_buffer_pct": 0.1, "order_timeout_sec": 120, "manage_external_holdings": False,
-    },
+    "risk": reference_risk(),
     "market": {"open_time": "09:00", "close_time": "15:20", "exchange_close_time": "15:30", "report_time": "15:40",
                "extra_holidays": []},
     "loop": {"interval_sec": 10, "idle_interval_sec": 60, "entry_scan_sec": 60, "scan_budget_sec": 15},
@@ -200,7 +199,7 @@ DEFAULTS: dict[str, Any] = {
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    out = dict(base)
+    out = deepcopy(base)
     for key, value in (override or {}).items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
             out[key] = _deep_merge(out[key], value)
@@ -565,3 +564,20 @@ def confirm_real_mode(
         print("\n입력이 중단되어 종료합니다.")
         return False
     return True
+
+
+def load_domestic_runtime(path=None):
+    return enforce_domestic_runtime(load_config(path))
+
+
+def enforce_domestic_runtime(cfg):
+    if cfg.is_real:
+        raise ConfigError("Unapproved runtime candidate: live execution is disabled pending acceptance review.")
+    try:
+        for section in ("insights", "dart", "realtime"):
+            if cfg.raw[section] != DEFAULTS[section]:
+                raise ValueError("Unreviewed " + section + " settings")
+        apply_profile(cfg)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    return cfg

@@ -167,3 +167,69 @@ def test_filter_sensitivity_is_not_promotion():
     rows=compare({DAY:{CODE:dataset()}},P)
     assert {"without_volume","without_rsi","strict_trend","capital_stress","later_fill"}<=rows.keys()
     assert not any(r["live_approved"] for r in rows.values())
+
+
+@pytest.mark.parametrize("entries,days",[(1,260),(2,160)])
+def test_stress_budget_keeps_existing_limits(entries,days):
+    from portfolio_replay import stress_plan
+    risk = Limits(max_entries=entries)
+    plan = stress_plan(P,risk)
+    assert 0 < plan["reduced_position_pct"] < risk.position_pct
+    assert 0 < plan["approximate_streak_loss_pct"] < risk.halt_pct == .35
+    assert plan["earliest_complete_sessions"] == days
+    assert not plan["loss_guaranteed"] and not plan["live_approved"]
+    result = walk_forward({DAY:{CODE:dataset()}},P,risk=risk)
+    assert not result["promotion_eligible"] and not result["operational_equivalence"]
+    assert result["conservative_cost"]["trades"] == 0
+    assert not result["conservative_cost"]["statistical_screen"]
+
+
+def test_expensive_securities_counted_once_without_taking_order_slots():
+    result = run(dataset(),risk=Limits(entry_cap=1000))
+    assert result["zero_qty"] == 1
+    assert result["zero_qty_symbol_days"] == {CODE:1}
+    assert result["opening_budget_blocked_symbol_days"] == {CODE:1}
+    assert not result["trades"] and not result["orders"]
+
+
+def test_no_silent_daily_diagnostic(tmp_path,capsys):
+    import backtest
+    assert backtest.main(["--csv",str(tmp_path/"not-accessed.csv")]) == 2
+    assert "--diagnostic-only" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("offset,stage,expected",[
+    (-60,"candidate","unobserved"),(1,"candidate","unobserved"),
+    (-59,"candidate","candidate"),(0,"candidate","candidate"),
+    (0,"news","blocked"),(-5,"dart","blocked"),(-2,"flow","blocked")])
+def test_filter_comparison_uses_only_past_same_config(tmp_path,offset,stage,expected):
+    import config
+    from runtime_evidence import config_digest,record_filter_stage
+    from logger import TradeRecorder
+    from portfolio_replay import match_filter_observations
+    import json
+    cfg = config.load_domestic_runtime()
+    trial = run(dataset(),costs=ZERO)
+    assert len(trial["proposals"]) == 1
+    day,code,tm = trial["proposals"][0]
+    stamp = dt.datetime.fromisoformat(day+"T"+tm+"+09:00")+dt.timedelta(seconds=offset)
+    db = TradeRecorder(":memory:",tmp_path/"reports")
+    try:
+        record_filter_stage(db,cfg,stamp,day.replace("-",""),code,stage,
+                            news_id="synthetic headline",dart_checked=True,factor=.7)
+        raw = db.get_meta("filter_stage:v1:"+day.replace("-","")+":"+code+":"+stamp.isoformat(timespec="microseconds"))
+        assert "synthetic headline" not in raw
+        row = json.loads(raw)
+        def check(rows):
+            return match_filter_observations(trial["proposals"],rows,config_digest(cfg))
+        assert check([row])[expected] == 1
+        assert check([])["unobserved"] == 1
+        assert not check([row])["operational_equivalence"]
+        with pytest.raises(ValueError):
+            check([dict(row,config="0"*64)])
+        if expected=="candidate":
+            assert check([row,row])["ambiguous"] == 1
+            assert check([dict(row,dart_checked=False)])["incomplete"] == 1
+            assert check([dict(row,news_id_hash=None)])["incomplete"] == 1
+    finally:
+        db.close()

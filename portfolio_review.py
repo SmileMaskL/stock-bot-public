@@ -14,7 +14,7 @@ import exchange_calendars as xc
 from cryptography.fernet import Fernet
 
 import portfolio_replay as study
-from config import load_config
+from config import load_domestic_runtime
 from strategy import StrategyParams
 
 
@@ -57,7 +57,13 @@ def prices(obs, day):
         require(l <= min(o,c) <= max(o,c) <= h)
         result.append(Candle(time(int(stamp[:2]),int(stamp[2:4])), *values))
     result.sort(key=lambda b:b.t)
-    require(len(result) == 391 and all(b.t == time(9+i//60,i%60) for i,b in enumerate(result)))
+    # Consume only through the forced exit. Retain and validate any later observations.
+    # Never use this partial session as a daily OHLC source.
+    last = StrategyParams().force_exit_time
+    required = (last.hour-9)*60+last.minute+1
+    require(required <= len(result) <= 391 and len({b.t for b in result}) == len(result))
+    require(result[-1].t <= time(15,30)
+            and all(b.t == time(9+i//60,i%60) for i,b in enumerate(result[:required])))
     return result
 
 
@@ -92,7 +98,38 @@ def past_bars(source, day, calendar, params):
     return history
 
 
-def read_sessions(root, bundles, key, symbols, params):
+def read_members(directory, days):
+    """Optional offline constituent files. Integrity and chronology, never issuer authentication."""
+    index = load((directory/"manifest.json").read_bytes())
+    require(set(index) == set(days))
+    members = {}
+    for day in days:
+        meta = index[day]
+        require(date.fromisoformat(day).isoformat() == day and meta["index"] == "KOSPI200"
+                and meta["effective"] == day and meta["source"] == "https://data.krx.co.kr/"
+                and date.fromisoformat(meta["known_on"]) < date.fromisoformat(day))
+        source = directory/(day+".csv")
+        require(not source.is_symlink() and source.stat().st_size <= 2_000_000)
+        raw = source.read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == meta["sha256"])
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("cp949")
+        rows = csv.reader(io.StringIO(text),strict=True)
+        header = next(rows)
+        require(len(set(header)) == len(header) and "종목코드" in header)
+        column = header.index("종목코드")
+        codes = []
+        for row in rows:
+            require(len(row) == len(header) and re.fullmatch("[0-9]{6}",row[column]))
+            codes.append(row[column])
+        require(len(codes) == len(set(codes)) == 200)
+        members[day] = study.MemberList(day,meta["known_on"],tuple(sorted(codes)),meta["sha256"])
+    return members
+
+
+def read_sessions(root, bundles, key, symbols, params, membership=None):
     """Never execute downloaded code. Bind local ciphertext to the archive's SHA-256 list."""
     archive = load((root/"archive.json").read_bytes())
     summary = load((root/"summary.json").read_bytes())
@@ -111,6 +148,8 @@ def read_sessions(root, bundles, key, symbols, params):
     require(inputs == set(archive["bundles"]))
     sessions,excluded = {},[]
     for day in days:
+        if membership is not None:
+            symbols = list(membership[day].symbols)
         info = summary["days"][day]
         subset = {name:h for name,h in archive["bundles"].items() if name[:10] == day}
         for name,digest in subset.items():
@@ -130,36 +169,50 @@ def read_sessions(root, bundles, key, symbols, params):
                 combined[code] = rows
         require(sorted(combined) == symbols)
         data = {s:(combined[s],past_bars(root/"daily"/(s+".csv"),day,calendar,params)) for s in symbols}
-        study.validate(day,data,params,None)
+        study.validate(day,data,params,membership)
         sessions[day] = data
     require(sessions)
     return sessions,excluded
 
 
-def run(root,bundles,key_file):
-    cfg = load_config()
+def run(root,bundles,key_file,members_dir=None,observations=None):
+    cfg = load_domestic_runtime()
     s = cfg.strategy
     require(cfg.mode == "virtual" and cfg.market["open_time"] == "09:00"
             and s["volume_time_adjust"] is True and s["max_entries_per_code_per_day"] == 1
             and s["bounded_entry_orders"] is True)
     p = StrategyParams.from_dict(s)
-    sessions,excluded = read_sessions(root,bundles,Fernet(key_file.read_bytes().strip()),cfg.watchlist,p)
+    membership = None
+    if members_dir is not None:
+        membership = read_members(members_dir, sorted(load((root/"summary.json").read_bytes())["days"]))
+    sessions,excluded = read_sessions(root,bundles,Fernet(key_file.read_bytes().strip()),cfg.watchlist,p,membership)
+    all_codes = sorted({code for data in sessions.values() for code in data})
     result = {"complete":len(sessions),"excluded":len(excluded),"live_approved":False,
-              "scope":"technical_only_fixed_universe_assumed_costs",
+              "scope":("technical_only_fixed_universe_assumed_costs" if membership is None
+                       else "technical_only_dated_input_assumed_costs"),
+              "post_exit_gaps":sum(len(bars)<391 for data in sessions.values() for bars,_ in data.values()),
+              "constituent_sources":{d:m.source_sha256 for d,m in (membership or {}).items()},
+              "matched_filter_history":False, "broker_costs_verified":False,
               "daily_input_digest":hashlib.sha256(b"".join(
                   hashlib.sha256((root/"daily"/(code+".csv")).read_bytes()).digest()
-                  for code in sorted(cfg.watchlist))).hexdigest()}
+                  for code in all_codes)).hexdigest()}
     for label,limits in (("capped",study.Limits(max_positions=1,max_entries=1,entry_cap=50_000)),
-                         ("profile",study.Limits())):
+                         ("profile",study.Limits()),
+                         ("lower_risk",study.Limits(position_pct=study.stress_plan(p,study.Limits())["reduced_position_pct"]))):
         limits = replace(limits,chase_pct=s["max_breakout_extension_pct"])
-        rows = study.compare(sessions,p,limits)
+        rows = study.compare(sessions,p,limits,membership)
+        if observations is not None:
+            from runtime_evidence import config_digest
+            comparison = study.match_filter_observations(rows["reference"]["proposals"],
+                                                         observations,config_digest(cfg))
+            rows["reference"]["filter_comparison"] = comparison
         # Never bridge gaps or suppress a later uninterrupted evidence period.
         tail = {d:v for d,v in sessions.items() if not excluded or d > excluded[-1]}
-        validation = study.walk_forward(tail,p,risk=limits)
+        validation = study.walk_forward(tail,p,risk=limits,membership=membership)
         validation["continuous_sessions"] = len(tail)
         if excluded:
             validation["blockers"].append("archive_gap_before_validation_tail")
-        result[label] = {"models":{k:{n:v for n,v in r.items() if n not in ("completed","daily")}
+        result[label] = {"models":{k:{n:v for n,v in r.items() if n not in ("completed","daily","proposals")}
                                    for k,r in rows.items()},"validation":validation}
     return result
 
@@ -169,8 +222,13 @@ if __name__ == "__main__":
     parser.add_argument("--archive",required=True,type=Path)
     parser.add_argument("--bundles",required=True,type=Path)
     parser.add_argument("--key-file",required=True,type=Path)
+    parser.add_argument("--members-dir",type=Path)
+    parser.add_argument("--observations",type=Path,help="Private local filter observations, JSON array")
     args = parser.parse_args()
     try:
-        print(json.dumps(run(args.archive,args.bundles,args.key_file),allow_nan=False,indent=2))
+        observations = load(args.observations.read_bytes()) if args.observations else None
+        require(observations is None or isinstance(observations,list))
+        print(json.dumps(run(args.archive,args.bundles,args.key_file,args.members_dir,observations),
+                         allow_nan=False,indent=2))
     except Exception:
         parser.exit(2,"Portfolio study withheld. Check encrypted inputs, history and session coverage.\n")

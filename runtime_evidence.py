@@ -64,3 +64,27 @@ def record_runtime_evidence(bot, source_commit, observed_at):
         bot.db.set_meta(key,encoded)
     bot.db.set_meta('runtime_features_v1',json.dumps(evidence,ensure_ascii=False))
     return evidence
+
+
+def record_filter_stage(db, cfg, observed, trade_date, code, stage, *, news_id=None,
+                        dart_checked=False, factor=None):
+    """Record the observed terminal stage only. No inferred pass for unscanned names."""
+    if cfg.mode != "virtual" or not cfg.raw.get("news_selection",{}).get("enabled"):
+        return
+    if (observed.tzinfo is None or observed.strftime("%Y%m%d") != trade_date
+            or observed.strftime("%z") != "+0900" or not re.fullmatch("[0-9]{6}",code)
+            or stage not in ("ai","chase","news","dart","flow","sizing","quote","candidate")):
+        raise ValueError("Invalid observation")
+    stamp = observed.isoformat(timespec="microseconds")
+    key = "filter_stage:v1:"+trade_date+":"+code+":"+stamp
+    payload = {"code":code,"at":stamp,"stage":stage,"config":config_digest(cfg),
+               "ai_enabled":cfg.ai["enabled"], "dart_checked":dart_checked,
+               "news_id_hash":hashlib.sha256(str(news_id).encode()).hexdigest() if news_id else None,
+               "factor":factor}
+    text = json.dumps(payload,separators=(",",":"),sort_keys=True,allow_nan=False)
+    with db.transaction():
+        previous = db.get_meta(key)
+        if previous is None:
+            db.set_meta(key,text)
+        elif previous != text:
+            raise ValueError("Ambiguous filter observation")

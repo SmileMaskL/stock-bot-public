@@ -5,9 +5,10 @@ The first signal and the recheck each require a completed candle. The model only
 fills on a later opening print; minute volume is a liquidity proxy, not fill proof.
 """
 from dataclasses import dataclass, replace
-from datetime import date, time
+from datetime import date, time, datetime, timezone, timedelta
 import math
 
+import paper_profile as profile
 from backtest import CostModel
 from entry_guard import recheck_limit, guard_entry
 from kis_api import krx_tick
@@ -18,14 +19,14 @@ from strategy import (ExitAction, PositionState, StrategyParams, day_fraction, e
 @dataclass(frozen=True)
 class Limits:
     capital: float = 10_000_000
-    max_positions: int = 2
-    max_entries: int = 2
-    position_pct: float = 5.0
+    max_positions: int = profile.MAX_SYMBOLS
+    max_entries: int = profile.MAX_ENTRIES
+    position_pct: float = profile.POSITION_PCT
     entry_cap: int | None = None
-    reserve_pct: float = .6
-    halt_pct: float = .35
+    reserve_pct: float = profile.BUY_BUFFER
+    halt_pct: float = profile.HALT_PCT
     chase_pct: float = 1.0
-    stop_slip_pct: float = .1
+    stop_slip_pct: float = profile.SLIP_PCT
     extra_delay: int = 0
 
 
@@ -81,7 +82,9 @@ def check_inputs(p, costs, risk):
     for v in (risk.reserve_pct, risk.stop_slip_pct, costs.fee_pct, costs.sell_tax_pct, costs.slippage_pct):
         if type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v < 10:
             raise ValueError("invalid cost")
-    if risk.max_positions > 2 or risk.max_entries > 2 or risk.position_pct > 5 or risk.halt_pct > .35 or risk.chase_pct > 1:
+    if (risk.max_positions > profile.MAX_SYMBOLS or risk.max_entries > profile.MAX_ENTRIES
+            or risk.position_pct > profile.POSITION_PCT or risk.halt_pct > profile.HALT_PCT
+            or risk.chase_pct > 1 or risk.reserve_pct < profile.BUY_BUFFER):
         raise ValueError("research cannot loosen the reference account controls")
 
 
@@ -138,14 +141,15 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
     if not positive(peak) or peak < cash:
         raise ValueError("invalid initial peak")
     dd = worst_day = 0.
-    trades, daily = [], {}
+    trades, daily, proposals = [], {}, []
     misses = unaffordable = submitted = 0
+    unaffordable_by_code, open_price_blocks = {}, {}
     # Keep conservative planning costs even when modeling cheaper executions.
-    buy_cost = max(.6,costs.fee_pct + costs.slippage_pct)
-    sell_cost = max(.9,costs.fee_pct + costs.sell_tax_pct + costs.slippage_pct)
+    buy_cost = max(profile.BUY_BUFFER,costs.fee_pct + costs.slippage_pct)
+    sell_cost = max(profile.SELL_BUFFER,costs.fee_pct + costs.sell_tax_pct + costs.slippage_pct)
     planning_cost = buy_cost + sell_cost
     cost_ok = ((1+params.take_profit_pct/100)*(1-sell_cost/100) /
-               (1+buy_cost/100)-1)*100 >= .3
+               (1+buy_cost/100)-1)*100 >= profile.MIN_NET
     if not sessions:
         raise ValueError("missing sessions")
     universe = None
@@ -157,6 +161,13 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
                 raise ValueError("unexplained change to the study universe")
             universe = set(data)
         start = cash
+        opening_budget = min(start*risk.position_pct/100, risk.entry_cap or start,
+                             max(0,start-peak*(1-risk.halt_pct/100))*100/
+                             (params.stop_loss_pct+planning_cost)/risk.max_positions)
+        for symbol,(bars,_) in data.items():
+            unit = bars[0].open*(1+max(risk.reserve_pct,costs.fee_pct)/100)
+            if unit > opening_budget:
+                open_price_blocks[symbol] = open_price_blocks.get(symbol,0)+1
         high_water_halt = persistent_halt or cash <= peak * (1-risk.halt_pct/100)
         positions, pending, watching, used = {}, {}, {}, set()
         sold, bought, too_expensive = {}, {}, set()
@@ -265,9 +276,11 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
                 if qty <= 0:
                     if code not in too_expensive:
                         unaffordable += 1
+                        unaffordable_by_code[code] = unaffordable_by_code.get(code,0)+1
                         too_expensive.add(code)
                     continue
                 pending[code] = (i+1+risk.extra_delay,qty,limit)
+                proposals.append((day,code,when.isoformat()))
                 submitted += 1
                 used.add(code)
         if positions or pending or sold:
@@ -275,8 +288,33 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
         daily[day] = cash-start
     return {**summary(trades),"halted":persistent_halt,"closing_equity":cash,"peak":peak,"orders":submitted,"missed":misses,"zero_qty":unaffordable,
             "capital_return_pct":100*(cash/risk.capital-1),"drawdown_pct":dd,"worst_day_pct":worst_day,
-            "daily":daily,"completed":trades,"universe":"dated_input" if membership else "fixed_watchlist",
+            "zero_qty_symbol_days":dict(sorted(unaffordable_by_code.items())),
+            "opening_budget_blocked_symbol_days":dict(sorted(open_price_blocks.items())),
+            "daily":daily,"completed":trades,"proposals":proposals,"universe":"dated_input" if membership else "fixed_watchlist",
             "cost_target_ok":cost_ok,"costs_verified":False,"live_approved":False}
+
+
+CAPITAL_COST = CostModel(profile.FEE_PCT,profile.TAX_PCT,profile.SLIP_PCT)
+MIN_ROUND_TRIPS = 200
+
+
+def stress_plan(params, risk, *, losses=8, train=60, test=20):
+    """Fixed size planning approximation. Actual sizing contracts as headroom falls."""
+    check_inputs(params,CAPITAL_COST,risk)
+    if any(type(v) is not int or v < 1 for v in (losses,train,test)):
+        raise ValueError("invalid stress scenario")
+    unit_loss = params.stop_loss_pct + profile.BUY_BUFFER + profile.SELL_BUFFER + risk.stop_slip_pct
+    initial = min(risk.position_pct,100*(risk.entry_cap or risk.capital)/risk.capital,
+                  100*risk.halt_pct/(unit_loss-risk.stop_slip_pct)/risk.max_positions)
+    reduced = min(risk.position_pct, .90*risk.halt_pct*100/(losses*unit_loss))
+    sessions = max(30, math.ceil(MIN_ROUND_TRIPS/risk.max_entries))
+    return dict(consecutive_stops=losses, initial_exposure_pct=initial,
+                estimated_first_loss_pct=initial*unit_loss/100,
+                reduced_position_pct=reduced,
+                approximate_streak_loss_pct=min(initial,reduced)*unit_loss*losses/100,
+                earliest_complete_sessions=train + max(2,math.ceil(sessions/test))*test,
+                minimum_round_trips=MIN_ROUND_TRIPS, halt_pct=risk.halt_pct,
+                loss_guaranteed=False, live_approved=False)
 
 
 def compare(sessions, params, risk=Limits(), membership=None):
@@ -291,7 +329,8 @@ def compare(sessions, params, risk=Limits(), membership=None):
         "later_fill": (params,replace(risk,extra_delay=1),CostModel()),
         "no_slippage_diagnostic": (params,risk,CostModel(.015,.2,0)),
         "higher_fees": (params,risk,CostModel(.03,.2,.1)),
-        "capital_stress": (params,risk,CostModel(.5,.3,.1)),
+        "capital_stress": (params,risk,CAPITAL_COST),
+        "smaller_entries": (params,replace(risk,position_pct=stress_plan(params,risk)["reduced_position_pct"]),CostModel()),
     }
     return {name:replay(sessions,p,costs=c,risk=r,membership=membership) for name,(p,r,c) in rules.items()}
 
@@ -307,11 +346,11 @@ def validation_summary(results):
     reasons = []
     if len(results) < 2 or len(days) < 30:
         reasons.append("insufficient_validation_sessions")
-    if len(combined) < 200:
+    if len(combined) < MIN_ROUND_TRIPS:
         reasons.append("insufficient_round_trips")
     if any(r["net"] <= 0 or (r["profit_factor"] or 0) < 1.3 for r in results) or (total["profit_factor"] or 0) < 1.3:
         reasons.append("cost_adjusted_profit_factor")
-    if any(r["drawdown_pct"] > .5 or r["worst_day_pct"] > .5 or r["halted"] for r in results):
+    if any(r["drawdown_pct"] > profile.TARGET_PCT or r["worst_day_pct"] > profile.TARGET_PCT or r["halted"] for r in results):
         reasons.append("drawdown_or_day_loss")
     starting = results[0]["closing_equity"]-sum(results[0]["daily"].values()) if results else None
     account_return = 100*total["net"]/starting if starting and combined else None
@@ -326,13 +365,13 @@ def walk_forward(sessions, params, *, risk=Limits(), train=60, test=20, membersh
     if any(type(n) is not int or n <= 0 for n in (train,test)):
         raise ValueError("invalid windows")
     days = sorted(sessions)
-    folds, normal, stress, baseline = [], [], [], []
+    folds, normal, stress, baseline, conservative = [], [], [], [], []
     choices = (params, replace(params,volume_ratio=max(1.8,params.volume_ratio)),
                replace(params,take_profit_pct=2.,stop_loss_pct=1.5))
     if membership is None and len({tuple(sorted(v)) for v in sessions.values()}) > 1:
         raise ValueError("unexplained universe switch across windows")
     for i in range(train,len(days)-test+1,test):
-        if any(rows and rows[-1]["halted"] for rows in (normal,stress,baseline)):
+        if any(rows and rows[-1]["halted"] for rows in (normal,stress,baseline,conservative)):
             break
         learning = {day:sessions[day] for day in days[i-train:i]}
         holdout = {day:sessions[day] for day in days[i:i+test]}
@@ -341,7 +380,8 @@ def walk_forward(sessions, params, *, risk=Limits(), train=60, test=20, membersh
             stats = replay(learning,p,risk=risk,costs=CostModel(.03,.2,.1),membership=membership)
             pf = stats["profit_factor"]
             scores.append((bool(stats["trades"] >= 10 and pf and pf >= 1.3 and stats["net"] > 0
-                                and stats["drawdown_pct"] <= .5 and stats["worst_day_pct"] <= .5),
+                                and not stats["halted"] and stats["drawdown_pct"] <= profile.TARGET_PCT
+                                and stats["worst_day_pct"] <= profile.TARGET_PCT),
                            stats["net"],-stats["drawdown_pct"]))
         winner = max(range(len(scores)), key=scores.__getitem__)
         qualified = scores[winner][0]
@@ -350,21 +390,59 @@ def walk_forward(sessions, params, *, risk=Limits(), train=60, test=20, membersh
         folds.append(dict(train_end=days[i-1], start=days[i], end=days[i+test-1],
                           selected=winner, qualified=qualified))
         for out,cost,decision in ((normal,CostModel(),winner), (stress,CostModel(.03,.2,.1),winner),
-                                  (baseline,CostModel(),0)):
+                                  (baseline,CostModel(),0), (conservative,CAPITAL_COST,winner)):
             capital = out[-1]["closing_equity"] if out else risk.capital
             peak = out[-1]["peak"] if out else risk.capital
             out.append(replay(holdout,choices[decision],risk=replace(risk,capital=capital),costs=cost,
                               membership=membership,previous_peak=peak))
     stats, adverse = validation_summary(normal), validation_summary(stress)
     reference = validation_summary(baseline)
+    conservative_stats = validation_summary(conservative)
     matched = bool(folds and len(folds) == (len(days)-train)//test and reference["sessions"] == stats["sessions"] and
                    all(w["qualified"] for w in folds) and reference["trades"] and stats["trades"])
     improvement = (stats["net"]-reference["net"])*100/risk.capital if matched else None
     return dict(folds=folds, reference_cost=stats, stressed_cost=adverse,
+                conservative_cost=conservative_stats,
+                plan=stress_plan(params,risk,train=train,test=test),
                 unchanged_strategy=reference, capital_return_change_pp=improvement,
                 screen=stats["statistical_screen"] and adverse["statistical_screen"] and
-                       matched and improvement > 0,
+                       conservative_stats["statistical_screen"] and matched and improvement > 0,
+                operational_equivalence=False, promotion_eligible=False,
                 blockers=["unverified_broker_costs","news_and_orderbook_not_replayed",
                           "independent_registration_not_checked",
                           "fixed_universe" if membership is None else "verify_constituent_provenance"],
                 live_approved=False)
+
+
+def match_filter_observations(proposals, rows, config_hash):
+    """Compare a frozen reference replay to already observed decisions, without changing returns."""
+    import re
+    if not re.fullmatch("[a-f0-9]{64}",config_hash):
+        raise ValueError("invalid configuration digest")
+    kst = timezone(timedelta(hours=9))
+    samples = {}
+    for r in rows:
+        stamp = datetime.fromisoformat(r["at"])
+        if (stamp.utcoffset() != timedelta(hours=9) or r["config"] != config_hash
+                or not re.fullmatch("[0-9]{6}",r["code"]) or r["ai_enabled"] is not False
+                or r["stage"] not in ("ai","chase","news","dart","flow","sizing","quote","candidate")):
+            raise ValueError("unmatched filter history")
+        samples.setdefault((stamp.date().isoformat(),r["code"]),[]).append((stamp,r))
+    counts = {"candidate":0,"blocked":0,"unobserved":0,"ambiguous":0,"incomplete":0}
+    if len(set(proposals)) != len(proposals):
+        raise ValueError("duplicate proposal")
+    for day,code,when in proposals:
+        cutoff = datetime.combine(date.fromisoformat(day),time.fromisoformat(when),tzinfo=kst)
+        events = [r for stamp,r in samples.get((day,code),[]) if 0 <= (cutoff-stamp).total_seconds() < 60]
+        if not events:
+            counts["unobserved"] += 1
+        elif len(events) > 1:
+            counts["ambiguous"] += 1
+        elif events[0]["stage"] != "candidate":
+            counts["blocked"] += 1
+        else:
+            event = events[0]
+            ok = (event["dart_checked"] is True and positive(event["factor"]) and event["factor"] <= 1
+                  and re.fullmatch("[a-f0-9]{64}",event["news_id_hash"] or ""))
+            counts["candidate" if ok else "incomplete"] += 1
+    return dict(counts, live_approved=False, operational_equivalence=False)

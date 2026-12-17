@@ -54,10 +54,10 @@ strategy:
   entry_end_time: '15:00'
   max_entries_per_code_per_day: 1
 risk:
-  daily_loss_limit_pct: 3.0
-  max_position_pct: 20.0
-  max_positions: 5
-  fee_buffer_pct: 0.1
+  daily_loss_limit_pct: 0.5
+  max_position_pct: 5.0
+  max_positions: 2
+  fee_buffer_pct: 0.6
   order_timeout_sec: 120
   manage_external_holdings: false
 market:
@@ -96,7 +96,7 @@ paths:
   db_file: trades.db
   report_dir: reports
 ai:
-  enabled: true
+  enabled: false
   provider: auto
   claude_cli_model: ''
   codex_cli_model: ''

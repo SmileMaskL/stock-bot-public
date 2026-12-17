@@ -13,6 +13,7 @@ import holidays
 
 from logger import TradeRecorder, get_logger
 from capital_guard import CapitalGuard
+import paper_profile as profile
 
 KST = ZoneInfo("Asia/Seoul")
 
@@ -80,10 +81,10 @@ class RiskManager:
         self.cfg = risk_cfg
         self.recorder = recorder
         self.log = get_logger("risk")
-        self.daily_loss_limit_pct = float(risk_cfg.get("daily_loss_limit_pct", 3.0))
-        self.max_position_pct = float(risk_cfg.get("max_position_pct", 20.0))
-        self.max_positions = int(risk_cfg.get("max_positions", 5))
-        self.fee_buffer_pct = float(risk_cfg.get("fee_buffer_pct", 0.1))
+        self.daily_loss_limit_pct = float(risk_cfg.get("daily_loss_limit_pct", profile.TARGET_PCT))
+        self.max_position_pct = float(risk_cfg.get("max_position_pct", profile.POSITION_PCT))
+        self.max_positions = int(risk_cfg.get("max_positions", profile.MAX_SYMBOLS))
+        self.fee_buffer_pct = float(risk_cfg.get("fee_buffer_pct", profile.BUY_BUFFER))
         self.open_time = _hhmm(market_cfg.get("open_time", "09:00"))
         self.close_time = _hhmm(market_cfg.get("close_time", "15:20"))          # 봇 주문 중단
         self.exchange_close = _hhmm(market_cfg.get("exchange_close_time", "15:30"))  # 거래소 정규장 마감

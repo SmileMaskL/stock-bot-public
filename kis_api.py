@@ -803,6 +803,8 @@ class KISClient:
                 if (min(parsed['ord_qty'],parsed['filled_qty'],parsed['remaining_qty'])<0
                         or parsed['filled_qty']+parsed['remaining_qty']>parsed['ord_qty']):
                     raise KISAPIError('BAD_CCLD', '주문·체결·잔여 수량의 관계가 올바르지 않습니다.')
+                if not str(r.get("ord_dt","")).strip():
+                    parsed["date_inferred"] = True
                 orders.append(parsed)
             if str(headers.get("tr_cont", "")).upper() in ("F", "M"):
                 fk, nk, tr_cont = data.get("ctx_area_fk100", ""), data.get("ctx_area_nk100", ""), "N"
