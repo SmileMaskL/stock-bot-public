@@ -13,7 +13,7 @@ from portfolio_budget import Holding, portfolio_budget
 from backtest import CostModel
 from entry_guard import recheck_limit, guard_entry
 from kis_api import krx_tick
-from strategy import (ExitAction, PositionState, StrategyParams, day_fraction, evaluate_entry,
+from strategy import (ExitAction, PositionState, StrategyParams, breakout_target, day_fraction, evaluate_entry,
                       evaluate_exit, is_entry_time)
 
 
@@ -134,9 +134,105 @@ def summary(trades):
             "profit_factor":wins/losses if losses else None}
 
 
-def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=None, previous_peak=None):
+@dataclass(frozen=True)
+class Trial:
+    """Offline hypotheses only. The default mirrors the original single-open replay."""
+    opens: int = 1
+    opening_range: bool = False
+    failed_breakout_exit: bool = False
+    initial_tick: bool = False
+    reclaim: bool = False
+    protect_gain: bool = False
+
+    def __post_init__(self):
+        if (type(self.opens) is not int or self.opens not in (1,3)
+                or type(self.opening_range) is not bool or type(self.failed_breakout_exit) is not bool
+                or type(self.initial_tick) is not bool or type(self.reclaim) is not bool
+                or type(self.protect_gain) is not bool or self.opening_range and self.reclaim):
+            raise ValueError("unsupported execution study")
+
+
+def limit_check(b, limit, qty, costs, *, halted, in_session):
+    """Next opening print plus adverse slippage, rounded up. Never infer a fill from the low."""
+    raw = costs.buy_fill(b.open)
+    charged = tick_price(raw,buy=True)
+    reasons = []
+    if halted:
+        reasons.append("halt")
+    if not in_session:
+        reasons.append("outside_entry")
+    if b.open % krx_tick(b.open):
+        reasons.append("opening_off_tick")
+    if b.open > limit:
+        reasons.append("open_above_limit")
+    elif raw > limit:
+        reasons.append("slippage_above_limit")
+    elif charged > limit:
+        reasons.append("rounding_above_limit")
+    if b.volume < qty:
+        reasons.append("volume_below_quantity")
+    return dict(at=b.t.isoformat(),opening=b.open,volume_proxy=b.volume,
+                raw_with_slippage=raw,tick=krx_tick(raw),required_price=charged,
+                excess_krw=max(0,charged-limit),reasons=reasons)
+
+
+def reclaim_pick(data, index, eligible):
+    """Buy a recovery through the intraday volume-weighted close after a pullback."""
+    if index < 30:
+        return None
+    picks = []
+    for code in sorted(eligible):
+        bars = data[code][0]
+        b = bars[index]
+        prior = bars[:index]
+        volume = sum(v.volume for v in prior)
+        if not volume or b.close <= b.open or b.close <= bars[0].open:
+            continue
+        level = sum(v.close*v.volume for v in prior)/volume
+        recent = prior[-10:]
+        avg = sum(v.volume for v in recent)/len(recent)
+        if (prior[-1].close <= level < b.close <= level*1.005 and
+                min(v.low for v in recent)<=level*.995 and 0 < avg < b.volume):
+            picks.append((-b.volume/avg,code,level))
+    if picks:
+        _,symbol,anchor = min(picks)
+        return symbol,anchor
+    return None
+
+
+def opening_pick(data, volumes, consumed, index, when, params, chase_pct):
+    """First observed crossing only. Rank all names on completed bars at the same time."""
+    if index < 30:
+        return None
+    ranked = sorted(data,key=lambda c:(-data[c][0][index].close/data[c][0][0].open,c))
+    for rank, code in enumerate(ranked):
+        if code in consumed:
+            continue
+        bars, hist = data[code]
+        b = bars[index]
+        level = max(max(x.high for x in bars[:30]),breakout_target(
+            bars[0].open,hist[-1]["high"],hist[-1]["low"],params.k))
+        if b.close <= level:
+            continue
+        consumed.add(code)
+        if rank*4 >= len(ranked) or b.close <= b.open:
+            continue
+        average = sum(x.volume for x in bars[index-20:index])/20
+        if average <= 0 or b.volume <= average:
+            continue
+        sig = evaluate_entry(hist,bars[0].open,b.close,volumes[code],
+                             replace(params,volume_ratio=0),day_fraction(when))
+        if guard_entry(sig,b.close,chase_pct).buy:
+            return code,level
+    return None
+
+
+def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=None,
+           previous_peak=None, trial=Trial()):
     """Replay without account access. Future tape only resolves previously submitted intents."""
-    check_inputs(params, costs, risk)
+    if type(trial) is not Trial:
+        raise ValueError("unknown offline trial")
+    check_inputs(params,costs,risk)
     cash = risk.capital
     peak = cash if previous_peak is None else previous_peak
     if not positive(peak) or peak < cash:
@@ -175,6 +271,10 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
         positions, pending, watching, used = {}, {}, {}, set()
         sold, bought, too_expensive = {}, {}, set()
         volumes = dict.fromkeys(data, 0.)
+        consumed, anchors, below = set(), {}, {}
+        opening_chosen = False
+        eligible = {code for code,(bars,_) in data.items() if
+                    bars[0].open*(1+max(risk.reserve_pct,costs.fee_pct)/100) <= opening_budget}
         def dispose(code, b, qty, why, level):
             nonlocal cash
             lot = positions[code]
@@ -186,7 +286,7 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
                 raise ValueError("bad sale")
             proceeds = costs.sell_proceeds(price,qty)
             intents.append(dict(day=day,code=code,side="SELL",at=b.t.isoformat(),qty=qty,
-                                limit=None,price=price,filled=qty,reason=why))
+                                limit=None,price=price,unadjusted=level,filled=qty,reason=why))
             cash += proceeds
             lot.received += proceeds
             lot.position.qty -= qty
@@ -207,15 +307,25 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
                     continue
                 del pending[code]
                 b = tape[code]
-                price = tick_price(costs.buy_fill(b.open),buy=True)
-                fill = price <= limit and b.volume >= qty and not high_water_halt and is_entry_time(b.t,params)
+                check = limit_check(b,limit,qty,costs,halted=high_water_halt,
+                                    in_session=is_entry_time(b.t,params))
+                price = check["required_price"]
+                fill = not check["reasons"]
                 intent = next(row for row in reversed(intents) if row["day"] == day
                               and row["code"] == code and row["side"] == "BUY")
+                intent["checks"].append(check)
+                # Keep the original quantity, price and risk reservation. No resubmission.
+                if (not fill and not high_water_halt and is_entry_time(b.t,params)
+                        and len(intent["checks"]) < trial.opens and i+1 < end
+                        and is_entry_time(time(9+(i+1)//60,(i+1)%60),params)):
+                    pending[code] = (i+1,qty,limit)
+                    continue
                 intent.update(price=price if fill else None,filled=qty if fill else 0,
                               outcome="filled" if fill else "unfilled",evaluated_at=b.t.isoformat())
                 if not fill:
                     misses += 1
                     continue
+                intent["unadjusted"] = b.open
                 spent = costs.buy_cost(price,qty)
                 if spent > cash:
                     raise ValueError("overcommitted cash")
@@ -236,9 +346,18 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
                         raise ValueError("ambiguous same-minute liquidity")
                     dispose(code,b,pos.qty,"STOP_LOSS",min(b.open,b.low))
                     continue
-                signal = evaluate_exit(pos,b.close,b.t,params)
-                if signal.action != ExitAction.NONE:
+                below[code] = below.get(code,0)+1 if b.close < anchors[code] else 0
+                exits = (replace(params,take_profit_pct=min(params.take_profit_pct,params.stop_loss_pct))
+                         if trial.failed_breakout_exit else params)
+                signal = evaluate_exit(pos,b.close,b.t,exits)
+                if trial.failed_breakout_exit and below[code] >= 2:
+                    sold[code] = (pos.qty,"FAILED_BREAKOUT")
+                elif signal.action != ExitAction.NONE:
                     sold[code] = (signal.qty,signal.action.value)
+                elif (trial.protect_gain and pos.highest_price >= pos.avg_price*1.01
+                      and b.close <= pos.highest_price*.995):
+                    # Use completed closes only. The next opening may gap below break-even.
+                    sold[code] = (pos.qty,"GAIN_RETRACE")
             bought.clear()
             equity = cash + sum(costs.sell_proceeds(costs.sell_fill(tape[c].close),lot.position.qty)
                                 for c,lot in positions.items())
@@ -258,7 +377,16 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
             when = time(9+(i+1)//60,(i+1)%60)
             if not is_entry_time(when,params):
                 continue
-            for code in sorted(tape):
+            selection = None
+            if trial.opening_range or trial.reclaim:
+                if opening_chosen:
+                    continue
+                selection = (reclaim_pick(data,i,eligible) if trial.reclaim else
+                             opening_pick(data,volumes,consumed,i,when,params,risk.chase_pct))
+                if selection is None:
+                    continue
+                opening_chosen = True
+            for code in ([selection[0]] if selection else sorted(tape)):
                 if len(positions)+len(pending) >= risk.max_positions or len(used) >= risk.max_entries:
                     break
                 if code in used:
@@ -266,6 +394,9 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
                 b = tape[code]
                 bars, history = data[code]
                 old = watching.pop(code,None)
+                if selection:
+                    # This is a first-cross signal, not a second order or a hindsight substitute.
+                    old = (i-1,b.close)
                 if old is None:
                     # Cumulative volume up to the last completed bar only.
                     sig = evaluate_entry(history,bars[0].open,b.close,volumes[code],params,day_fraction(when))
@@ -276,9 +407,25 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
                 if old[0] != i-1:
                     continue
                 fresh = dict(price=b.close, open=bars[0].open, volume=volumes[code], trading_halt=False)
-                _,limit,_ = recheck_limit(history,old[1],fresh,params,when,time(9),risk.chase_pct,True)
-                if not limit:
+                if trial.reclaim:
+                    limit = tick_price(b.close,buy=False)
+                    ceiling = selection[1] * (1+min(.5,risk.chase_pct)/100)
+                else:
+                    entry_params = replace(params,volume_ratio=0) if selection else params
+                    approved,limit,_ = recheck_limit(history,old[1],fresh,entry_params,when,time(9),
+                                                      risk.chase_pct,True)
+                    if not limit:
+                        continue
+                    ceiling = approved.target_price*(1+risk.chase_pct/100)
+                if selection and limit <= selection[1]:
                     continue
+                if limit > ceiling:
+                    continue
+                if trial.initial_tick:
+                    # Fix the ceiling before reading any future quote. No subsequent repricing.
+                    plus = limit+krx_tick(limit)
+                    if plus <= ceiling and plus % krx_tick(plus)==0:
+                        limit = plus
                 reserved = sum(costs.buy_cost(lim,q) for _,q,lim in pending.values())
                 floor = max(start,peak)*(1-risk.halt_pct/100)
                 risk_budget = max(0,equity-floor)*100/(params.stop_loss_pct+planning_cost)/risk.max_positions
@@ -292,17 +439,19 @@ def replay(sessions, params, *, costs=CostModel(), risk=Limits(), membership=Non
                 budget = min(cash-reserved,equity*risk.position_pct/100,risk_budget,assigned.available)
                 if risk.entry_cap is not None:
                     budget = min(budget,risk.entry_cap)
-                qty = math.floor(budget/(old[1]*(1+max(risk.reserve_pct,costs.fee_pct)/100)))
+                qty = math.floor(budget/(max(old[1],limit)*(1+max(risk.reserve_pct,costs.fee_pct)/100)))
                 if qty <= 0:
                     if code not in too_expensive:
                         unaffordable += 1
                         unaffordable_by_code[code] = unaffordable_by_code.get(code,0)+1
                         too_expensive.add(code)
                     continue
+                anchors[code] = selection[1] if selection else approved.target_price
                 pending[code] = (i+1+risk.extra_delay,qty,limit)
                 proposals.append((day,code,when.isoformat()))
                 intents.append(dict(day=day,code=code,side="BUY",at=when.isoformat(),qty=qty,
-                                    limit=limit,price=None,filled=0,reason="ENTRY",outcome="pending"))
+                                    limit=limit,decision_close=b.close,price=None,filled=0,
+                                    reason="ENTRY",checks=[],outcome="pending"))
                 submitted += 1
                 used.add(code)
         if positions or pending or sold:

@@ -175,7 +175,7 @@ def read_sessions(root, bundles, key, symbols, params, membership=None):
     return sessions,excluded
 
 
-def run(root,bundles,key_file,members_dir=None,observations=None,*,paper=None,source=None,period=None):
+def run(root,bundles,key_file,members_dir=None,observations=None,*,paper=None,source=None,period=None,execution_study=False):
     from runtime_evidence import config_digest
     if paper is not None:
         require(source and period and observations is None)
@@ -208,6 +208,10 @@ def run(root,bundles,key_file,members_dir=None,observations=None,*,paper=None,so
         dated_files=len(membership or {}), complete_200_symbol_days=sum(
             len(data)==200 and membership is not None for data in sessions.values()),
         publication_verified=False, delisted_coverage_verified=False, representative=False)
+    if execution_study:
+        from execution_review import execution_review
+        result["execution_study"] = execution_review(sessions,p,chase_pct=s["max_breakout_extension_pct"],
+                                                     membership=membership,details=paper is not None)
     if paper is not None:
         result["order_costs"]=paper["costs"]
         same_config=[r for r in paper["observations"] if r["config"]==config_digest(cfg)]
@@ -251,6 +255,7 @@ if __name__ == "__main__":
     parser.add_argument("--source",help="Expected reference source commit")
     parser.add_argument("--settlement",type=Path)
     parser.add_argument("--settlement-sha256")
+    parser.add_argument("--execution-study",action="store_true",help="Fixed offline execution scenarios")
     parser.add_argument("--encrypted-output",type=Path)
     args = parser.parse_args()
     try:
@@ -270,7 +275,7 @@ if __name__ == "__main__":
         else:
             require(not any((args.source,args.period,args.settlement,args.settlement_sha256,args.encrypted_output)))
         report=run(args.archive,args.bundles,args.key_file,args.members_dir,observations,
-                   paper=paper,source=args.source,period=args.period)
+                   paper=paper,source=args.source,period=args.period,execution_study=args.execution_study)
         encoded=json.dumps(report,allow_nan=False,indent=2)
         if paper is None:
             print(encoded)

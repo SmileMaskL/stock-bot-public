@@ -64,7 +64,7 @@ def test_no_research_in_live_package(tmp_path):
     files = build(tmp_path/"candidate.zip")["files"]
     assert "order_service.py" in files
     assert not {"backtest.py","portfolio_replay.py","portfolio_review.py","paper_validation.py",
-                "paper_comparison.py","settlement_review.py","contest_isolation.py"}.intersection(files)
+                "paper_comparison.py","execution_review.py","settlement_review.py","contest_isolation.py"}.intersection(files)
 
 
 @pytest.mark.parametrize("drop",[range(376,391),range(380,390),[390]])

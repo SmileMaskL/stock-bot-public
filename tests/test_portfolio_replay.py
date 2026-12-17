@@ -287,3 +287,170 @@ def test_budget_rejects_ambiguous_exposures(bad):
     if bad=="unpriced": args["pending"]=[("222222",2,0)]
     with pytest.raises(ValueError):
         portfolio_budget(**args)
+
+
+@pytest.mark.parametrize("case,reason",[
+    ("slip","slippage_above_limit"),("gap","open_above_limit"),
+    ("low_volume","volume_below_quantity"),("off_tick","opening_off_tick"),
+    ("halt","halt"),("end","outside_entry")])
+def test_explain_missed_orders_without_assigning_price_from_low(case,reason):
+    from portfolio_replay import limit_check
+    bar=Bar(dt.time(9,25),open=300000,low=299000,high=300500,close=300000)
+    if case=="gap": bar=replace(bar,open=300500)
+    if case=="low_volume": bar=replace(bar,volume=1)
+    if case=="off_tick": bar=replace(bar,open=299750)
+    r=limit_check(bar,300000,2,CostModel() if case=="slip" else ZERO,
+                  halted=case=="halt",in_session=case!="end")
+    assert r["reasons"]==[reason]
+    if case=="slip":
+        assert r["raw_with_slippage"]==pytest.approx(300150)
+        assert r["tick"]==r["excess_krw"]==500
+        assert r["required_price"]==300500
+
+
+@pytest.mark.parametrize("n,filled",[(1,True),(2,True),(3,True),(4,False)])
+def test_same_limit_is_never_repriced_while_resting(n,filled):
+    from portfolio_replay import Trial
+    bars,h=dataset()
+    for i in range(n-1):
+        bars[6+i]=replace(bars[6+i],open=10020)
+    result=run((bars,h),trial=Trial(opens=3))
+    intent=result["intents"][0]
+    assert intent["limit"]==10020 and len(intent["checks"])==min(n,3)
+    assert result["orders"]==1 and result["trades"]==int(filled)
+    assert result["missed"]==int(not filled)
+    assert intent["at"]=="09:06:00"
+    if filled:
+        assert intent["price"]<=intent["limit"] and result["completed"][0].entry==intent["evaluated_at"]
+    else:
+        assert result["net"]==0 and intent["price"] is None
+
+
+@pytest.mark.parametrize("bad",[dict(opens=2),dict(opens=True),dict(opening_range=1),
+                                dict(protect_gain=1),dict(reclaim=True,opening_range=True)])
+def test_no_arbitrary_experiment_parameters(bad):
+    from portfolio_replay import Trial
+    with pytest.raises(ValueError):
+        Trial(**bad)
+
+
+def test_initial_tick_is_priced_before_open_and_sized_at_limit():
+    from portfolio_replay import Trial
+    bars,h=dataset()
+    bars[6]=replace(bars[6],open=10020)
+    base=run((bars,h))
+    assert base["orders"]==base["missed"]==1
+    cap=Limits(entry_cap=40350)
+    trial=Trial(initial_tick=True)
+    a=run((bars,h),risk=cap,trial=trial)["intents"][0]
+    assert a["price"]==a["limit"]==10030 and a["qty"]==3
+    bars[6]=replace(bars[6],open=10050,high=10050)
+    b=run((bars,h),risk=cap,trial=trial)["intents"][0]
+    assert b["price"] is None and b["limit"]==a["limit"] and b["qty"]==a["qty"]
+    assert b["qty"]*b["limit"]*1.006<=cap.entry_cap
+
+
+def test_failed_breakout_uses_two_closes_then_next_open():
+    from portfolio_replay import Trial
+    bars,h=dataset()
+    for i in (7,8):
+        bars[i]=replace(bars[i],low=9990,close=9990)
+    bars[9]=replace(bars[9],open=9970,low=9970)
+    r=run((bars,h),trial=Trial(failed_breakout_exit=True),costs=ZERO)
+    assert r["completed"][0].exit=="09:09:00"
+    assert r["completed"][0].reason=="FAILED_BREAKOUT" and r["intents"][-1]["price"]==9970
+    bars[8]=replace(bars[8],low=9500)
+    trade=run((bars,h),trial=Trial(failed_breakout_exit=True))["completed"][0]
+    assert trade.exit=="09:08:00" and trade.reason=="STOP_LOSS"
+
+
+def test_gain_retrace_cannot_fill_on_earlier_high():
+    from portfolio_replay import Trial
+    bars,h=dataset()
+    bars[7]=replace(bars[7],high=10200)
+    assert run((bars,h),trial=Trial(protect_gain=True))["completed"][0].reason=="EOD_CLOSE"
+    bars[7]=replace(bars[7],close=10200)
+    trade=run((bars,h),trial=Trial(protect_gain=True))["completed"][0]
+    assert trade.exit=="09:09:00" and trade.reason=="GAIN_RETRACE"
+
+
+def test_opening_signal_uses_only_finished_minutes_and_rejects_late_data():
+    from portfolio_replay import Trial
+    bars,h=dataset()
+    bars[30]=replace(bars[30],close=10040,high=10040,volume=6500)
+    trial=Trial(opening_range=True,initial_tick=True)
+    a=run((bars,h),trial=trial)
+    assert a["orders"]==1 and a["intents"][0]["at"]=="09:31:00"
+    bars[-3]=replace(bars[-3],high=20000,volume=10**7)
+    assert run((bars,h),trial=trial)["intents"][0]==a["intents"][0]
+    bars[30]=replace(bars[30],volume=200)
+    bars[31]=replace(bars[31],close=10050,high=10050,volume=12000)
+    assert run((bars,h),trial=trial)["orders"]==0
+
+
+def test_recovery_signal_requires_liquidity_and_affordability():
+    from portfolio_replay import Trial
+    bars,h=dataset()
+    bars[29]=replace(bars[29],low=9900,close=10000)
+    bars[30]=replace(bars[30],close=10040,high=10040,volume=7500)
+    trial=Trial(reclaim=True)
+    a=run((bars,h),trial=trial)
+    assert a["orders"]==1 and a["intents"][0]["at"]=="09:31:00"
+    assert not run((bars,h),trial=trial,risk=Limits(entry_cap=5000))["orders"]
+    bars[30]=replace(bars[30],volume=1)
+    assert not run((bars,h),trial=trial)["orders"]
+
+
+def test_cost_reporting_tracks_all_legs_and_does_not_double_charge():
+    from execution_review import describe,breakdown
+    bars,h=dataset()
+    bars[7]=replace(bars[7],close=10400,high=10400)
+    bars[8]=replace(bars[8],open=10400,high=10400)
+    result=run((bars,h))
+    stats=describe(result,CostModel())
+    assert len(result["intents"])==3
+    assert stats["unadjusted_gross"]-stats["slippage_and_ticks"]-stats["commission"]-stats["sell_tax"]==pytest.approx(stats["net"])
+    assert stats["sell_tax"]==pytest.approx(sum(v["price"]*v["filled"]*.002 for v in result["intents"] if v["side"]=="SELL"))
+    assert stats["without_best_net"] is None and "orders_private" not in stats
+    with pytest.raises(ValueError):
+        breakdown(result["intents"],CostModel(),result["net"]+1)
+
+
+def test_offline_report_keeps_losing_and_unfilled_scenarios_separate():
+    from execution_review import execution_review,CASES,HYPOTHESES
+    r=execution_review({DAY:{CODE:dataset()}},P,chase_pct=1)
+    assert not r["live_approved"] and not r["promotion_eligible"] and not r["independent_evidence"]
+    assert set(r["hypotheses"])=={"capped","profile"}
+    assert set(r["hypotheses"]["profile"])==set(HYPOTHESES)
+    for model in r["hypotheses"]["capped"].values():
+        assert set(model["cases"])==set(CASES)
+        for record in model["cases"].values():
+            assert "orders_private" not in record
+            if not record["trades"]:
+                assert not record["same_completed_sample_as_base"]
+                assert record["positive_after_costs"] is None and record["turnover_return_pct"] is None
+
+
+def test_concentration_risk_and_limit_stress_are_not_approval():
+    from execution_review import describe
+    bars,h=dataset()
+    pair=dataset()
+    pair[0][7]=replace(pair[0][7],low=9700)
+    r=replay({DAY:{CODE:(bars,h),"222222":pair}},P)
+    x=describe(r,CostModel(),details=True)
+    assert (x["wins"],x["losses"])==(1,1)
+    assert x["without_best_net"]==pytest.approx(min(t.net for t in r["completed"]))
+    assert x["orders_private"]==r["intents"]
+    assert x["orders_are_estimates"]
+
+
+def test_delayed_open_is_checked_once_and_ttl_expires_before_cutoff():
+    from portfolio_replay import Trial
+    bars,h=dataset()
+    # The last permitted entry clock cannot be extended by a resting limit.
+    shortened=replace(P,entry_end_time=dt.time(9,7))
+    for i in (6,7):
+        bars[i]=replace(bars[i],open=10020)
+    r=replay({DAY:{CODE:(bars,h)}},shortened,trial=Trial(opens=3))
+    assert r["orders"]==r["missed"]==1 and not r["trades"]
+    assert all(v["at"]<="09:07:00" for v in r["intents"][0]["checks"])
