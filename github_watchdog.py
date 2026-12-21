@@ -310,6 +310,44 @@ def inspect_private(now, heartbeat_close=time(15,20), *, duplicate=None):
                 return [PROTECTED_IDLE_STARTUP_PENDING]
         return issues
 
+def session_diagnostic(now):
+    """Classify the latest visible scheduled run. Never clear a missing-session alarm."""
+    unknown = 'schedule_evidence_unavailable'
+    try:
+        day = now.astimezone(KST).date()
+        since = datetime.combine(day, time.min, tzinfo=KST).astimezone(timezone.utc)
+        path = ('actions/workflows/paper.yml/runs?branch=main&event=schedule&per_page=100'
+                + '&created=%3E%3D' + since.strftime('%Y-%m-%dT%H:%M:%SZ'))
+        page = api(path)
+        rows = page['workflow_runs']
+        total = page['total_count']
+        if not isinstance(rows, list) or type(total) is not int or len(rows) != total or total > 100:
+            return unknown
+        states = set()
+        for row in rows:
+            created = datetime.fromisoformat(row['created_at'])
+            if created.tzinfo is None or created > now:
+                return unknown
+            if created.astimezone(KST).date() != day:
+                continue
+            if (row.get('repository', {}).get('full_name') != PUBLIC_REPO
+                    or row.get('head_branch') != 'main' or row.get('event') != 'schedule'
+                    or row.get('path') != '.github/workflows/paper.yml'):
+                return unknown
+            states.add(row['status'])
+        if 'in_progress' in states:
+            return 'scheduled_run_active_without_session'
+        if states.intersection({'pending', 'waiting', 'queued', 'requested'}):
+            return 'scheduled_run_waiting'
+        if states and states <= {'completed'}:
+            return 'scheduled_run_ended_without_session'
+        if not states:
+            return 'no_scheduled_run_visible_today'
+    except Exception:
+        pass
+    return unknown
+
+
 def main():
     try:
         event=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
@@ -342,6 +380,8 @@ def main():
             return 0
         opts={'duplicate':duplicate} if duplicate else {}
         issues=inspect_private(now,parse_hhmm(cfg.market['close_time']),**opts)
+        if any(issue in MISSING for issue in issues):
+            print('SESSION_DIAGNOSTIC: ' + session_diagnostic(now))
         if duplicate:
             if issues:
                 return alarm(issues)
