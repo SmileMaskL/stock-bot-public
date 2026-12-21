@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 from urllib.request import Request, urlopen
 from contextlib import closing
 from github_paper_runner import git, unpack_state, PUBLIC_REPO, STATE_REPO
+from monitor_evidence import MISSING, confirmed_pause, ledger_alerts, matching_owner, replaced_schedule
+from monitor_notice import BRANCH, alarm, ssh_identity
 
 KST=ZoneInfo('Asia/Seoul')
 BAD={'failure','cancelled','timed_out','action_required','startup_failure','stale'}
@@ -186,13 +188,14 @@ def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=
     """Pure monitoring rules. No lease release, order, restart or account change."""
     if meta.get('owner')!='github': return ['host_ownership_review']
     if meta.get('fill_alert_queue_ok') is False: return ['private_fill_alert_queue_failed']
+    if meta.get('retention_ok') is False: return ['private_retention_failed']
     today=now.strftime('%Y-%m-%d')
     done=set(meta.get('completed',[]))
     if meta.get('dirty'):
         if active_status not in ('in_progress','queued','waiting','pending','requested'):
             return ['interrupted_session_requires_reconciliation']
         issues=[]
-        if (now-checkpoint_at).total_seconds()>720: issues.append('private_checkpoint_stale')
+        if not -60 <= (now-checkpoint_at).total_seconds() <= 720: issues.append('private_checkpoint_stale')
         # The child intentionally stops trading heartbeats after its configured
         # market close; checkpoints still prove the wrapper remains alive.
         if time(9,10)<=now.time().replace(tzinfo=None)<heartbeat_close:
@@ -205,8 +208,9 @@ def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=
         if recent_errors: issues.append('private_runtime_errors_detected')
         if uncertain_orders: issues.append('uncertain_orders_require_review')
         return issues
-    if uncertain_orders:
-        return ['uncertain_orders_require_review']
+    if uncertain_orders or recent_errors:
+        return (['uncertain_orders_require_review'] if uncertain_orders else []) + (
+            ['private_runtime_errors_detected'] if recent_errors else [])
     if unsettled_orders and f'{today}:pm' in done:
         return ['unsettled_orders_after_session']
     if meta.get('last_audit_date')==today and meta.get('last_audit_ok') is False:
@@ -220,14 +224,9 @@ def assess(meta, now, checkpoint_at, heartbeat_at, active_status, recent_errors=
         return ['daily_session_not_completed']
     return []
 
-def inspect_private(now, heartbeat_close=time(15,20)):
+def inspect_private(now, heartbeat_close=time(15,20), *, duplicate=None):
     base=Path(os.environ['RUNNER_TEMP'])/'stockbot-watchdog-private'
-    base.mkdir(mode=0o700,parents=True,exist_ok=True)
-    identity=base/'identity'
-    identity.write_text(os.environ['STATE_DEPLOY_KEY'].strip()+'\n',encoding='utf-8')
-    identity.chmod(0o600)
-    known=base/'known_hosts'; known.write_text(os.environ['STATE_KNOWN_HOSTS'],encoding='utf-8')
-    os.environ['GIT_SSH_COMMAND']=f'ssh -i "{identity}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="{known}"'
+    ssh_identity(base)
     state=base/'state'
     git(base,'clone','--depth','1','--single-branch','--branch','runtime-state',f'git@github.com:{STATE_REPO}.git',str(state))
     meta=json.loads((state/'control.json').read_text())
@@ -240,7 +239,20 @@ def inspect_private(now, heartbeat_close=time(15,20)):
         run=api('actions/runs/'+run_id)
         status=run['status']
     data=base/'data'
-    unpack_state((state/'ledger.enc').read_bytes(),data,os.environ['STATE_ENCRYPTION_KEY'])
+    if duplicate is not None:
+        started=active_job_started_at(meta,run)
+        if not matching_owner(meta,duplicate,run,started,now,checkpoint_at):
+            return ['paper_workflow_failed_or_interrupted']
+    try:
+        unpack_state((state/'ledger.enc').read_bytes(),data,os.environ['STATE_ENCRYPTION_KEY'])
+    except Exception:
+        return ['private_checkpoint_unavailable']
+    with closing(sqlite3.connect((data/'trades.db').as_uri()+'?mode=ro',uri=True)) as db:
+        db.execute('PRAGMA trusted_schema=OFF')
+        db.execute('PRAGMA query_only=ON')
+        discrepancies=ledger_alerts(db,now)
+        if discrepancies:
+            return discrepancies
     # Backup delivery for the currently running older runner and missed final notifications.
     queue_diagnostics={}
     queue_issues=queue_snapshot_fills(data/'trades.db',os.environ['STATE_ENCRYPTION_KEY'],base,
@@ -262,23 +274,79 @@ def inspect_private(now, heartbeat_close=time(15,20)):
             and (heartbeat is None or (now-heartbeat).total_seconds()>900)):
         started_at=active_job_started_at(meta,run)
     with closing(sqlite3.connect((data/'trades.db').as_uri()+'?mode=ro',uri=True)) as db:
-        if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':
-            return ['private_ledger_integrity_failed']
         errors=0
-        for (ts,) in db.execute('SELECT ts FROM errors'):
+        reconciliation_error=False
+        for ts,source in db.execute('SELECT ts,source FROM errors'):
             dt=datetime.fromisoformat(ts)
             if dt.tzinfo is None: dt=dt.replace(tzinfo=KST)
-            if now-timedelta(minutes=20)<=dt<=now: errors+=1
+            if now-timedelta(minutes=20)<=dt<=now+timedelta(seconds=60):
+                errors+=1
+                reconciliation_error |= source in ('reconcile_integrity','reconcile','order_totals')
         uncertain=db.execute("SELECT count(*) FROM orders WHERE status='UNCERTAIN'").fetchone()[0]
         unsettled=db.execute("SELECT count(*) FROM orders WHERE status IN ('PENDING_SUBMIT','UNCERTAIN','SUBMITTED','PARTIAL')").fetchone()[0]
         issues=assess(meta,now,checkpoint_at,heartbeat,status,errors,uncertain,heartbeat_close,unsettled,
                       active_started_at=started_at)
+        if reconciliation_error:
+            issues.append('private_reconciliation_error')
+        # Never waive an interrupted, dirty, stale, failed or ambiguous session.
+        # Manual disablement alone is not an approval. Any state change breaks
+        # the receipt, as does reactivation or a later disable operation.
+        if len(issues)==1 and issues[0] in MISSING and not unsettled:
+            workflow=api('actions/workflows/paper.yml')
+            if workflow.get('state')=='disabled_manually':
+                folder=base/'monitor-proof'
+                git(base,'clone','--depth','1','--single-branch','--branch',BRANCH,
+                    f'git@github.com:{STATE_REPO}.git',str(folder))
+                proof=folder/'pause.json'
+                if proof.is_file() and not proof.is_symlink() and proof.stat().st_size<=512:
+                    revision=git(state,'rev-parse','HEAD').decode('ascii').strip()
+                    if confirmed_pause(db,meta,workflow,json.loads(proof.read_text('utf-8')),revision,now):
+                        print('Monitoring: authorized pause and closed checkpoint verified.')
+                        return []
         if issues==['trading_heartbeat_stale'] and not queue_diagnostics.get('cursor_ahead'):
             if protected_idle_checkpoint(db,meta,now,checkpoint_at,started_at):
                 return [PROTECTED_IDLE_CHECKPOINT]
             if protected_idle_startup_pending(db,meta,now,checkpoint_at,started_at):
                 return [PROTECTED_IDLE_STARTUP_PENDING]
         return issues
+
+def session_diagnostic(now):
+    """Classify the latest visible scheduled run. Never clear a missing-session alarm."""
+    unknown = 'schedule_evidence_unavailable'
+    try:
+        day = now.astimezone(KST).date()
+        since = datetime.combine(day, time.min, tzinfo=KST).astimezone(timezone.utc)
+        path = ('actions/workflows/paper.yml/runs?branch=main&event=schedule&per_page=100'
+                + '&created=%3E%3D' + since.strftime('%Y-%m-%dT%H:%M:%SZ'))
+        page = api(path)
+        rows = page['workflow_runs']
+        total = page['total_count']
+        if not isinstance(rows, list) or type(total) is not int or len(rows) != total or total > 100:
+            return unknown
+        states = set()
+        for row in rows:
+            created = datetime.fromisoformat(row['created_at'])
+            if created.tzinfo is None or created > now:
+                return unknown
+            if created.astimezone(KST).date() != day:
+                continue
+            if (row.get('repository', {}).get('full_name') != PUBLIC_REPO
+                    or row.get('head_branch') != 'main' or row.get('event') != 'schedule'
+                    or row.get('path') != '.github/workflows/paper.yml'):
+                return unknown
+            states.add(row['status'])
+        if 'in_progress' in states:
+            return 'scheduled_run_active_without_session'
+        if states.intersection({'pending', 'waiting', 'queued', 'requested'}):
+            return 'scheduled_run_waiting'
+        if states and states <= {'completed'}:
+            return 'scheduled_run_ended_without_session'
+        if not states:
+            return 'no_scheduled_run_visible_today'
+    except Exception:
+        pass
+    return unknown
+
 
 def main():
     try:
@@ -287,22 +355,38 @@ def main():
             print('NOTIFICATION TEST: no broker calls, no orders, no state changes.')
             return 1
         completed=event.get('workflow_run',{})
+        duplicate=None
+        now=datetime.now(KST)
         if completed.get('conclusion') in BAD:
-            print('HEALTH_ALERT: paper_workflow_failed_or_interrupted')
-            return 1
+            duplicate=replaced_schedule(completed,now,api)
+            if duplicate is None:
+                return alarm(['paper_workflow_failed_or_interrupted'])
+        elif 'workflow_run' in event and completed.get('conclusion') not in ('success','skipped'):
+            return alarm(['paper_workflow_failed_or_interrupted'])
         if os.getenv('PAPER_ENABLED')!='true':
+            if duplicate:
+                return alarm(['paper_workflow_failed_or_interrupted'])
             print('Monitoring: paper trading intentionally disabled.')
             return 0
-        now=datetime.now(KST)
         from config import load_config, parse_hhmm
         from risk_manager import RiskManager
         cfg=load_config(Path(__file__).with_name('config.yaml'))
         calendar=RiskManager(cfg.risk,cfg.market,None)
         if not calendar.is_trading_day(now.date()) or not time(8,55)<=now.time().replace(tzinfo=None)<=time(16,20):
+            if duplicate:
+                return alarm(['paper_workflow_failed_or_interrupted'])
             # A completed failure above is still alerted outside market hours.
             print('Monitoring: outside expected trading window.')
             return 0
-        issues=inspect_private(now,parse_hhmm(cfg.market['close_time']))
+        opts={'duplicate':duplicate} if duplicate else {}
+        issues=inspect_private(now,parse_hhmm(cfg.market['close_time']),**opts)
+        if any(issue in MISSING for issue in issues):
+            print('SESSION_DIAGNOSTIC: ' + session_diagnostic(now))
+        if duplicate:
+            if issues:
+                return alarm(issues)
+            print('Monitoring: verified superseded pending schedule; active session and checkpoint healthy.')
+            return 0
         if issues==[PROTECTED_IDLE_CHECKPOINT]:
             print('MONITORING_DEGRADED: protected_idle_checkpoint_verified; regular trading heartbeat unavailable.')
             return 0
@@ -310,13 +394,11 @@ def main():
             print('MONITORING_DEGRADED: protected_idle_startup_pending; awaiting second current-session snapshot, regular trading heartbeat unavailable.')
             return 0
         if issues:
-            print('HEALTH_ALERT: '+','.join(issues))
-            return 1
+            return alarm(issues)
         print('Monitoring: expected session and private state checks passed.')
         return 0
     except Exception:
-        print('HEALTH_ALERT: monitoring_could_not_verify_private_state')
-        return 1
+        return alarm(['monitoring_could_not_verify_private_state'])
 
 if __name__=='__main__':
     raise SystemExit(main())

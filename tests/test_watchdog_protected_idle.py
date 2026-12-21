@@ -228,6 +228,19 @@ def test_inspection_keeps_other_health_failures_and_labels_fallback(tmp_path,mon
         data.mkdir(parents=True)
         with sqlite3.connect(data/'trades.db') as dst:
             h.db.backup(dst)
+            # The unit fixtures above only need status. Integration probes also
+            # reconcile a real-shaped partial/complete order journal.
+            from logger import SCHEMA
+            dst.execute('ALTER TABLE orders RENAME TO statuses')
+            dst.execute('ALTER TABLE errors ADD COLUMN source TEXT')
+            dst.executescript(SCHEMA)
+            dst.execute("""INSERT INTO orders(ts, trade_date, code, side, qty, price, order_type,
+                odno, status, filled_qty, avg_fill_price)
+                SELECT ?, ?, '000001','BUY',1,100,'LIMIT','N'||rowid,status,
+                    status='FILLED',CASE WHEN status='FILLED' THEN 100 ELSE 0 END FROM statuses""",
+                (h.now.isoformat(),h.now.strftime('%Y%m%d')))
+            dst.execute("""INSERT INTO executions(ts,trade_date,order_id,odno,code,side,qty,price)
+                SELECT ts,trade_date,id,odno,code,side,1,100 FROM orders WHERE status='FILLED'""")
     for name,value in {'RUNNER_TEMP':str(tmp_path),'STATE_DEPLOY_KEY':'synthetic',
                        'STATE_KNOWN_HOSTS':'synthetic','STATE_ENCRYPTION_KEY':'synthetic'}.items():
         monkeypatch.setenv(name,value)
